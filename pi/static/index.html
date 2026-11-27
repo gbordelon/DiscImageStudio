@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Disc Image Studio · Pi</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Disc Image Studio <span class="tag">Pi burn station</span></h1>
+  <nav id="tabs">
+    <button data-tab="burn" class="active">Burn</button>
+    <button data-tab="generate">Generate</button>
+    <button data-tab="calibrate">Calibrate</button>
+    <button data-tab="files">Files &amp; presets</button>
+  </nav>
+  <div id="statusline" class="muted"></div>
+</header>
+
+<div id="login" class="card hidden">
+  <h2>Access token</h2>
+  <p class="muted">The server printed it at start-up, and it is saved in <code>&lt;work&gt;/token</code> on the Pi.</p>
+  <form id="loginForm"><input id="tokenInput" autocomplete="off" placeholder="token"> <button>Connect</button></form>
+</div>
+
+<main id="app" class="hidden">
+  <!-- ============================================================ BURN -->
+  <section id="tab-burn" class="tab">
+    <div class="grid2">
+      <div class="card">
+        <h2>Drive</h2>
+        <div class="row">
+          <label>Device <select id="deviceSelect"></select></label>
+          <button id="checkMedia">Check disc</button>
+          <button id="ejectBtn" class="ghost">Eject</button>
+        </div>
+        <dl id="mediaInfo" class="kv"></dl>
+        <details><summary>Raw dvd+rw-mediainfo output</summary><pre id="mediaRaw"></pre></details>
+      </div>
+      <div class="card">
+        <h2>Burn an image</h2>
+        <label>Image <select id="burnIso"></select></label>
+        <div class="row">
+          <label>Speed <select id="burnSpeed">
+            <option>1</option><option>2</option><option selected>4</option><option>6</option><option>8</option><option>16</option>
+          </select>×</label>
+          <label>Writer <select id="burnBackend"><option>growisofs</option><option>cdrskin</option></select></label>
+        </div>
+        <label class="check"><input type="checkbox" id="burnDry"> Test only (dry run / laser off)</label>
+        <label>Notes for the burn log <input id="burnNotes" placeholder="e.g. Imation batch A, room 20 °C"></label>
+        <p class="warn">Always burn at the same speed you calibrated with. DVD-R is write-once.</p>
+        <button id="burnBtn" class="primary">Burn</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================================================ GENERATE -->
+  <section id="tab-generate" class="tab hidden">
+    <div class="grid2">
+      <div class="card">
+        <h2>1 · Picture</h2>
+        <input type="file" id="imageFile" accept="image/png,image/jpeg,image/bmp,image/gif,image/svg+xml">
+        <p class="muted">SVG files are rasterised in the browser at 2048 px. Simple, high-contrast art reads best.</p>
+        <label>Or pick an uploaded image <select id="imageSelect"></select></label>
+        <img id="imagePreview" class="thumb" alt="">
+      </div>
+      <div class="card">
+        <h2>2 · Disc geometry</h2>
+        <label>Preset <select id="genPreset"></select></label>
+        <div id="genGeometry" class="geom"></div>
+      </div>
+      <div class="card">
+        <h2>3 · Output</h2>
+        <label>Output name <input id="genOutput" placeholder="my-art"></label>
+        <div class="row">
+          <label><input type="radio" name="genMode" value="image" checked> Picture only</label>
+          <label><input type="radio" name="genMode" value="hybrid"> Files + picture</label>
+        </div>
+        <div id="hybridOpts" class="hidden">
+          <label>Data folder (under &lt;work&gt;/data) <select id="genDataDir"></select></label>
+          <label>Files at <select id="genFilePos"><option value="inner">inner ring</option><option value="outer">outer ring</option></select></label>
+          <label>Volume label <input id="genLabel" maxlength="32"></label>
+        </div>
+        <div class="row">
+          <label>Dither <input type="number" id="genDither" min="0" max="1" step="0.05" value="0"></label>
+          <label>Brightness <input type="number" id="genBright" min="-64" max="64" step="1" value="0"></label>
+          <label>Start angle ° <input type="number" id="genAngle" min="-360" max="360" step="1" value="0"></label>
+        </div>
+        <div class="row">
+          <button id="previewBtn">Projection preview</button>
+          <button id="generateBtn" class="primary">Generate ISO</button>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Previews</h2>
+        <div class="previews">
+          <figure><img id="projImg" alt=""><figcaption>Projection</figcaption></figure>
+          <figure><img id="readbackImg" alt=""><figcaption>Simulated read-back</figcaption></figure>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================================================ CALIBRATE -->
+  <section id="tab-calibrate" class="tab hidden">
+    <div class="card">
+      <h2>Calibration</h2>
+      <div class="row">
+        <label>Session <select id="calibSelect"></select></label>
+        <button id="calibNewBtn" class="ghost">New session…</button>
+      </div>
+      <div id="calibNew" class="hidden sub">
+        <p class="muted">Creates a ReferenceCross target (concentric circles + crosshair) from the starting geometry. For Imation discs, start from the Ritek DVD-R preset if your media ID starts with RITEK, otherwise from the standard 12 cm DVD.</p>
+        <div class="row">
+          <label>Name <input id="calibName" placeholder="imation-ritek-g05"></label>
+          <label>Media ID <input id="calibMediaId" placeholder="from Check disc"></label>
+        </div>
+        <label>Starting preset <select id="calibPreset"></select></label>
+        <div id="calibGeometry" class="geom"></div>
+        <button id="calibCreateBtn" class="primary">Generate target ISO</button>
+      </div>
+      <ol id="calibSteps" class="steps"></ol>
+    </div>
+
+    <div id="calibWork" class="hidden">
+      <div class="card">
+        <div class="row">
+          <label>Photo of the burned target <input type="file" id="calibPhoto" accept="image/jpeg,image/png"></label>
+          <label class="check"><input type="checkbox" id="calibMirror"> Mirror horizontally</label>
+          <span class="muted">Shot of the data side, outer edge and centre hole visible. Resized to 3000 px before upload. If no fit passes, try re-uploading mirrored.</span>
+        </div>
+        <div class="toolbar">
+          <span>Edit:</span>
+          <label><input type="radio" name="calibMode" value="outer" checked> Outer edge <b id="nOuter">0</b></label>
+          <label><input type="radio" name="calibMode" value="hole"> Centre hole <b id="nHole">0</b></label>
+          <label><input type="radio" name="calibMode" value="curve"> Curve points <b id="nCurve">0</b></label>
+          <button id="undoPt" class="ghost">Undo last</button>
+          <button id="clearPts" class="ghost">Clear mode</button>
+          <button id="zoomFit" class="ghost">Fit view</button>
+          <label class="check"><input type="checkbox" id="showRect" disabled> Show rectified</label>
+        </div>
+        <p id="calibHint" class="muted"></p>
+        <div id="canvasWrap"><canvas id="calibCanvas"></canvas></div>
+        <p class="muted">Click to add a point · drag a point to move it · wheel to zoom · drag empty space (or hold Shift) to pan.</p>
+        <div class="row">
+          <button id="rectifyBtn">Rectify from edges</button>
+          <span id="rectifyInfo" class="muted"></span>
+        </div>
+        <div class="row">
+          <label class="check"><input type="checkbox" id="fitPitch" checked> Fit cubic pitch</label>
+          <button id="fitBtn" class="primary" disabled>Reverse-infer parameters</button>
+          <span id="fitInfo" class="muted"></span>
+        </div>
+        <div id="candidates"></div>
+        <div id="savePreset" class="hidden sub">
+          <h3>Save as preset</h3>
+          <div class="row">
+            <label>Preset id <input id="presetId" placeholder="imation-dvdr-ritek"></label>
+            <label>Display name <input id="presetName" placeholder="Imation DVD-R (Ritek G05)"></label>
+            <label>Burn speed <input id="presetSpeed" type="number" min="1" max="24" value="4"></label>
+          </div>
+          <button id="presetSaveBtn" class="primary">Save preset</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================================================ FILES -->
+  <section id="tab-files" class="tab hidden">
+    <div class="grid2">
+      <div class="card">
+        <h2>Disc images</h2>
+        <table id="isoTable"></table>
+        <label>Upload a finished ISO <input type="file" id="isoUpload" accept=".iso"></label>
+      </div>
+      <div class="card">
+        <h2>Uploaded pictures &amp; previews</h2>
+        <table id="uploadTable"></table>
+      </div>
+      <div class="card">
+        <h2>Presets</h2>
+        <table id="presetTable"></table>
+      </div>
+      <div class="card">
+        <h2>Engine</h2>
+        <p class="muted">Runs the DVD engine's deterministic regression suite on the Pi.</p>
+        <button id="selftestBtn">Run self-test</button>
+        <p><a id="burnLog" target="_blank">Burn log (JSON lines)</a></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================================================ JOBS -->
+  <aside class="card" id="jobs">
+    <h2>Jobs</h2>
+    <div id="jobList"></div>
+    <pre id="jobLog" class="hidden"></pre>
+  </aside>
+</main>
+
+<div id="toast" class="hidden"></div>
+<script src="app.js"></script>
+</body>
+</html>

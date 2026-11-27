@@ -16,11 +16,15 @@ internal static class Program
                 foreach (DiscCommandDescriptor command in module.Descriptor.Commands)
                     Console.WriteLine($"  {command.Name,-20} {command.Description}");
             }
+            Console.WriteLine("\nDVD calibration (headless, JSON in / JSON out)");
+            foreach ((string name, string description) in CalibrationCommands.Commands)
+                Console.WriteLine($"  {name,-20} {description}");
             return 0;
         }
 
         try
         {
+            if (CalibrationCommands.Handles(args[0])) return CalibrationCommands.Run(args);
             return ConsoleModuleRunner.Run(args);
         }
         catch (OperationCanceledException)

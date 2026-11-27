@@ -1,0 +1,406 @@
+using System.Globalization;
+using System.Text.Json;
+using DiscImageStudio.Core.Calibration;
+using DiscImageStudio.Dvd;
+
+namespace DiscImageStudio.Cli;
+
+/// <summary>
+/// Headless DVD calibration workflow for the Raspberry Pi web front end.
+/// Each command reads one JSON request file and writes one JSON result file, so the
+/// browser-side point editor can drive the same Core fitters the WPF workspace uses:
+///   calib-target  : ReferenceCross target ISO plus its .calibration.json record
+///   calib-rectify : photo outer-edge / centre-hole pixels to a disc-mm homography
+///   calib-fit     : rectified curve points (mm, Y down) to fitted disc parameters
+/// Only DVD is wired up here; CD and Blu-ray stay in the desktop application.
+/// </summary>
+internal static class CalibrationCommands
+{
+    private const double AcceptedRmsMm = 0.35;
+    private const double AcceptedMaxMm = 0.8;
+    private const int MaxOutlinePoints = 1500;
+
+    internal static readonly (string Name, string Description)[] Commands =
+    [
+        ("calib-target", "Write a DVD ReferenceCross calibration ISO and its .calibration.json record"),
+        ("calib-rectify", "Fit the photo homography from outer-edge and centre-hole pixel points"),
+        ("calib-fit", "Fit DVD radii and cubic pitch from rectified curve points"),
+    ];
+
+    internal static bool Handles(string command) =>
+        Commands.Any(entry => entry.Name.Equals(command, StringComparison.OrdinalIgnoreCase));
+
+    internal static int Run(string[] arguments)
+    {
+        string command = arguments[0].ToLowerInvariant();
+        Dictionary<string, string> options = ParseOptions(arguments.AsSpan(1));
+        return command switch
+        {
+            "calib-target" => Target(options),
+            "calib-rectify" => Rectify(options),
+            "calib-fit" => Fit(options),
+            _ => throw new ArgumentException($"Unknown calibration command '{arguments[0]}'."),
+        };
+    }
+
+    // --input request.json --iso-output target.iso
+    // { innerRadiusMm, outerRadiusMm, totalSectors, usableSectors?, channelBitNm?,
+    //   pitchLinear?, pitchQuadratic?, pitchCubic? }
+    private static int Target(Dictionary<string, string> options)
+    {
+        using JsonDocument request = ReadRequest(options);
+        JsonElement root = request.RootElement;
+        string isoPath = Path.GetFullPath(Require(options, "iso-output"));
+        string recordPath = Path.ChangeExtension(isoPath, ".calibration.json");
+        if (File.Exists(isoPath) || File.Exists(recordPath))
+            throw new IOException($"Refusing to overwrite an existing calibration output: {isoPath}");
+
+        long totalSectors = root.GetProperty("totalSectors").GetInt64();
+        long? usableSectors = root.TryGetProperty("usableSectors", out JsonElement usable)
+            && usable.ValueKind == JsonValueKind.Number ? usable.GetInt64() : null;
+        CalibrationParameters parameters = new(
+            CalibrationDiscKind.Dvd,
+            root.GetProperty("innerRadiusMm").GetDouble(),
+            root.GetProperty("outerRadiusMm").GetDouble(),
+            totalSectors,
+            OptionalDouble(root, "channelBitNm", DvdStreamingOptions.StandardChannelBitLengthNm),
+            OptionalDouble(root, "pitchLinear", 0),
+            OptionalDouble(root, "pitchQuadratic", 0),
+            OptionalDouble(root, "pitchCubic", 0),
+            UsableSectors: usableSectors);
+        parameters.Validate();
+
+        CalibrationTarget target = CalibrationTarget.Create(parameters, artwork: CalibrationArtwork.ReferenceCross);
+        DvdStreamingOptions dvd = new(
+            checked((uint)parameters.Sectors),
+            parameters.InnerRadiusMm,
+            parameters.OuterRadiusMm,
+            parameters.LinearDensity,
+            0,
+            PitchLinear: parameters.PitchLinear,
+            PitchQuadratic: parameters.PitchQuadratic,
+            PitchCubic: parameters.PitchCubic,
+            ReadCompatibility: parameters.DvdReadCompatibility,
+            UsableSectors: parameters.UsableSectors is { } value ? checked((uint)value) : null,
+            ReadCompatibilityMode: target.EffectiveDvdReadCompatibilityMode);
+
+        string? directory = Path.GetDirectoryName(isoPath);
+        if (directory is not null) Directory.CreateDirectory(directory);
+        try
+        {
+            DvdImageGenerator.GenerateCalibration(target, isoPath, dvd);
+            CalibrationSession session = new(target, [], new CalibrationFitOptions(RadiusRangeMm: 0.02));
+            CalibrationSessionJson.Save(recordPath, session);
+        }
+        catch
+        {
+            // A half-written ISO without its record cannot be interpreted later.
+            TryDelete(isoPath);
+            TryDelete(recordPath);
+            throw;
+        }
+
+        WriteResult(options, writer =>
+        {
+            writer.WriteBoolean("succeeded", true);
+            writer.WriteString("iso", isoPath);
+            writer.WriteString("record", recordPath);
+            writer.WriteString("targetId", target.Id);
+            WriteParameters(writer, "parameters", parameters);
+        });
+        Console.WriteLine($"calibration target written: {isoPath}");
+        return 0;
+    }
+
+    // --input request.json --output result.json
+    // { outer: [[x,y],...], hole: [[x,y],...], discRadiusMm?: 60, holeRadiusMm?: 7.5 }
+    private static int Rectify(Dictionary<string, string> options)
+    {
+        using JsonDocument request = ReadRequest(options);
+        JsonElement root = request.RootElement;
+        CalibrationPoint[] outer = ReadPoints(root.GetProperty("outer"));
+        CalibrationPoint[] hole = ReadPoints(root.GetProperty("hole"));
+        double discRadius = OptionalDouble(root, "discRadiusMm", 60);
+        double holeRadius = OptionalDouble(root, "holeRadiusMm", 7.5);
+
+        CalibrationPhotoFitResult fit = CalibrationPhotoRectifier.Fit(outer, hole, discRadius, holeRadius);
+        bool usable = fit.Succeeded && fit.Transform is { } transform && transform.IsValidForDisc(discRadius);
+        WriteResult(options, writer =>
+        {
+            writer.WriteBoolean("succeeded", usable);
+            writer.WriteString("message", fit.Message);
+            writer.WriteNumber("outerRmsPixels", Finite(fit.OuterRmsPixels));
+            writer.WriteNumber("holeRmsPixels", Finite(fit.HoleRmsPixels));
+            if (usable && fit.Transform is { } accepted)
+            {
+                writer.WriteStartArray("discToSourceMatrix9");
+                foreach (double value in accepted.DiscToSourceMatrix9) writer.WriteNumberValue(value);
+                writer.WriteEndArray();
+            }
+        });
+        Console.WriteLine(usable
+            ? string.Create(CultureInfo.InvariantCulture,
+                $"rectified: outer rms {fit.OuterRmsPixels:0.0} px, hole rms {fit.HoleRmsPixels:0.0} px")
+            : $"rectification failed: {fit.Message}");
+        return usable ? 0 : 2;
+    }
+
+    // --session target.calibration.json --input request.json --output result.json
+    // { points: [[xMm,yMm],...] (rectified, disc centre origin, Y down, inside to outside),
+    //   fitPitch?: true, autoRange?: true, radiusRangeMm?: 0.02 }
+    private static int Fit(Dictionary<string, string> options)
+    {
+        CalibrationSession session = CalibrationSessionJson.Load(Require(options, "session"));
+        CalibrationTarget target = session.Target;
+        if (target.Parameters.Kind != CalibrationDiscKind.Dvd)
+            throw new ArgumentException("calib-fit currently supports DVD calibration records only.");
+        if (target.HasBoundaryPattern || !target.HasCrossArms)
+            throw new ArgumentException("This record is not a cross or single-line target; use the desktop application.");
+
+        using JsonDocument request = ReadRequest(options);
+        JsonElement root = request.RootElement;
+        CalibrationPoint[] points = ReadPoints(root.GetProperty("points"));
+        bool fitPitch = OptionalBool(root, "fitPitch", true);
+        bool auto = OptionalBool(root, "autoRange", true);
+        double range = OptionalDouble(root, "radiusRangeMm", session.FitOptions?.RadiusRangeMm ?? 0.02);
+
+        CalibrationFitOptions fitOptions = (session.FitOptions ?? new CalibrationFitOptions()) with
+        {
+            SearchCenter = null,
+            RadiusRangeMm = range,
+            FitDvdPitch = fitPitch && !target.HasSingleRadialLine,
+            AdaptiveRobustScale = true,
+            AutoRange = auto,
+        };
+        CalibrationCrossTrace[] traces = [new(0, points)];
+        (CalibrationFitResult result, double usedRange) = FitWithAutoRange(target, traces, fitOptions, auto);
+
+        double[] radii = points.Select(p => Math.Sqrt(p.X * p.X + p.Y * p.Y)).ToArray();
+        double minRadius = radii.Length > 0 ? radii.Min() : 0;
+        double maxRadius = radii.Length > 0 ? radii.Max() : 0;
+
+        WriteResult(options, writer =>
+        {
+            writer.WriteBoolean("succeeded", result.Succeeded);
+            writer.WriteBoolean("boundaryLimited", result.BoundaryLimited);
+            writer.WriteNumber("radiusRangeMm", usedRange);
+            writer.WriteNumber("pointCount", points.Length);
+            writer.WriteStartArray("warnings");
+            foreach (string warning in result.Warnings) writer.WriteStringValue(warning);
+            writer.WriteEndArray();
+            writer.WriteStartArray("candidates");
+            foreach (CalibrationFitCandidate candidate in result.Candidates)
+            {
+                writer.WriteStartObject();
+                bool accepted = double.IsFinite(candidate.RmsErrorMm) && double.IsFinite(candidate.MaxErrorMm)
+                    && candidate.RmsErrorMm <= AcceptedRmsMm && candidate.MaxErrorMm <= AcceptedMaxMm;
+                writer.WriteBoolean("best", result.Succeeded && candidate.Parameters == result.BestParameters
+                    && candidate.RotationRadians == result.RotationRadians);
+                writer.WriteBoolean("residualAccepted", accepted);
+                writer.WriteNumber("rmsErrorMm", Finite(candidate.RmsErrorMm));
+                writer.WriteNumber("maxErrorMm", Finite(candidate.MaxErrorMm));
+                writer.WriteNumber("outlierCount", candidate.OutlierCount);
+                writer.WriteNumber("rotationRadians", candidate.RotationRadians);
+                WriteParameters(writer, "parameters", candidate.Parameters);
+                WriteOutline(writer, target, candidate, points, minRadius, maxRadius);
+                writer.WriteEndObject();
+            }
+            writer.WriteEndArray();
+        });
+        Console.WriteLine(result.Succeeded
+            ? string.Create(CultureInfo.InvariantCulture,
+                $"fit: {result.Candidates.Count} candidates, best rms {result.RmsErrorMm:0.###} mm")
+            : "fit did not pass: " + string.Join(" | ", result.Warnings));
+        return result.Succeeded ? 0 : 2;
+    }
+
+    /// <summary>Same widening ladder as the desktop CalibrationViewModel: a boundary-clamped
+    /// optimum is not a measurement, so widen until the answer is interior.</summary>
+    private static (CalibrationFitResult Result, double Range) FitWithAutoRange(CalibrationTarget target,
+        IReadOnlyList<CalibrationCrossTrace> traces, CalibrationFitOptions options, bool auto)
+    {
+        if (!auto) return (CalibrationCrossFitter.Fit(target, traces, options), options.RadiusRangeMm);
+        double[] ranges = [options.RadiusRangeMm, 0.1, 0.5, 2, 5];
+        CalibrationFitResult? best = null;
+        CalibrationFitResult? last = null;
+        double bestRange = options.RadiusRangeMm;
+        foreach (double range in ranges.Where(r => r >= options.RadiusRangeMm).Distinct().OrderBy(r => r))
+        {
+            CalibrationFitResult result = CalibrationCrossFitter.Fit(target, traces, options with { RadiusRangeMm = range });
+            last = result;
+            if (result.Succeeded && !result.BoundaryLimited) return (result, range);
+            if (result.Succeeded && (best is null || result.RmsErrorMm < best.RmsErrorMm))
+            {
+                best = result;
+                bestRange = range;
+            }
+            if (!result.Succeeded && result.Candidates.Count == 0) break;
+        }
+        return (best ?? last ?? CalibrationCrossFitter.Fit(target, traces, options), bestRange);
+    }
+
+    private static void WriteOutline(Utf8JsonWriter writer, CalibrationTarget target,
+        CalibrationFitCandidate candidate, CalibrationPoint[] observed, double minRadius, double maxRadius)
+    {
+        writer.WriteStartArray("outline");
+        IReadOnlyList<CalibrationPoint> outline = [];
+        if (maxRadius > minRadius && minRadius > 0)
+        {
+            outline = CalibrationCrossPrediction.GetOutline(target, candidate.Parameters,
+                minRadius, maxRadius, candidate.RotationRadians, armIndex: 0);
+            int stride = Math.Max(1, (int)Math.Ceiling(outline.Count / (double)MaxOutlinePoints));
+            for (int index = 0; index < outline.Count; index++)
+            {
+                if (index % stride != 0 && index != outline.Count - 1) continue;
+                writer.WriteStartArray();
+                writer.WriteNumberValue(outline[index].X);
+                writer.WriteNumberValue(outline[index].Y);
+                writer.WriteEndArray();
+            }
+        }
+        writer.WriteEndArray();
+
+        // A point beyond a small multiple of the mean residual is visibly off the prediction.
+        writer.WriteStartArray("outlierIndices");
+        if (outline.Count >= 2)
+        {
+            double threshold = Math.Max(0.2, Finite(candidate.RmsErrorMm) * 2.5);
+            for (int index = 0; index < observed.Length; index++)
+                if (DistanceToPolyline(observed[index], outline) > threshold) writer.WriteNumberValue(index);
+        }
+        writer.WriteEndArray();
+    }
+
+    private static double DistanceToPolyline(CalibrationPoint point, IReadOnlyList<CalibrationPoint> line)
+    {
+        double best = double.PositiveInfinity;
+        for (int index = 1; index < line.Count; index++)
+        {
+            CalibrationPoint a = line[index - 1], b = line[index];
+            double dx = b.X - a.X, dy = b.Y - a.Y;
+            double lengthSquared = dx * dx + dy * dy;
+            double t = lengthSquared <= 0 ? 0
+                : Math.Clamp(((point.X - a.X) * dx + (point.Y - a.Y) * dy) / lengthSquared, 0, 1);
+            double ex = point.X - (a.X + t * dx), ey = point.Y - (a.Y + t * dy);
+            best = Math.Min(best, Math.Sqrt(ex * ex + ey * ey));
+        }
+        return best;
+    }
+
+    private static void WriteParameters(Utf8JsonWriter writer, string name, CalibrationParameters parameters)
+    {
+        writer.WriteStartObject(name);
+        writer.WriteNumber("innerRadiusMm", parameters.InnerRadiusMm);
+        writer.WriteNumber("outerRadiusMm", parameters.OuterRadiusMm);
+        writer.WriteNumber("totalSectors", parameters.Sectors);
+        if (parameters.UsableSectors is { } usable) writer.WriteNumber("usableSectors", usable);
+        writer.WriteNumber("channelBitNm", parameters.LinearDensity);
+        writer.WriteNumber("pitchLinear", parameters.PitchLinear);
+        writer.WriteNumber("pitchQuadratic", parameters.PitchQuadratic);
+        writer.WriteNumber("pitchCubic", parameters.PitchCubic);
+        writer.WriteEndObject();
+    }
+
+    private static CalibrationPoint[] ReadPoints(JsonElement array)
+    {
+        if (array.ValueKind != JsonValueKind.Array) throw new ArgumentException("Point lists must be JSON arrays of [x, y].");
+        if (array.GetArrayLength() > 20_000) throw new ArgumentException("Too many points.");
+        var points = new List<CalibrationPoint>(array.GetArrayLength());
+        foreach (JsonElement item in array.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Array || item.GetArrayLength() != 2)
+                throw new ArgumentException("Each point must be [x, y].");
+            double x = item[0].GetDouble(), y = item[1].GetDouble();
+            if (!double.IsFinite(x) || !double.IsFinite(y)) throw new ArgumentException("Point coordinates must be finite.");
+            points.Add(new CalibrationPoint(x, y));
+        }
+        return points.ToArray();
+    }
+
+    private static JsonDocument ReadRequest(Dictionary<string, string> options)
+    {
+        string path = Require(options, "input");
+        if (new FileInfo(path).Length > 4 * 1024 * 1024) throw new ArgumentException("Request file is too large.");
+        return JsonDocument.Parse(File.ReadAllText(path));
+    }
+
+    private static void WriteResult(Dictionary<string, string> options, Action<Utf8JsonWriter> body)
+    {
+        string path = Path.GetFullPath(Require(options, "output-json", "output"));
+        string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (FileStream stream = new(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (Utf8JsonWriter writer = new(stream, new JsonWriterOptions { Indented = true }))
+            {
+                writer.WriteStartObject();
+                body(writer);
+                writer.WriteEndObject();
+            }
+            File.Move(temporary, path, overwrite: true);
+        }
+        finally
+        {
+            TryDelete(temporary);
+        }
+    }
+
+    private static Dictionary<string, string> ParseOptions(ReadOnlySpan<string> arguments)
+    {
+        Dictionary<string, string> values = new(StringComparer.OrdinalIgnoreCase);
+        for (int index = 0; index < arguments.Length; index++)
+        {
+            string argument = arguments[index];
+            if (!argument.StartsWith("--", StringComparison.Ordinal) || argument.Length == 2)
+                throw new ArgumentException($"Unexpected argument '{argument}'. Options must start with --.");
+            int equals = argument.IndexOf('=');
+            string key, value;
+            if (equals >= 0)
+            {
+                key = argument[2..equals];
+                value = argument[(equals + 1)..];
+            }
+            else
+            {
+                key = argument[2..];
+                if (++index >= arguments.Length) throw new ArgumentException($"Missing value for --{key}.");
+                value = arguments[index];
+            }
+            if (!values.TryAdd(key, value)) throw new ArgumentException($"Option --{key} was specified more than once.");
+        }
+        return values;
+    }
+
+    private static string Require(Dictionary<string, string> options, string key, string? alias = null)
+    {
+        if (options.TryGetValue(key, out string? value) && !string.IsNullOrWhiteSpace(value)) return value;
+        if (alias is not null && options.TryGetValue(alias, out string? aliased) && !string.IsNullOrWhiteSpace(aliased))
+            return aliased;
+        throw new ArgumentException($"Missing required option --{key}.");
+    }
+
+    private static double OptionalDouble(JsonElement root, string name, double fallback) =>
+        root.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.Number
+            ? value.GetDouble() : fallback;
+
+    private static bool OptionalBool(JsonElement root, string name, bool fallback) =>
+        root.TryGetProperty(name, out JsonElement value) && value.ValueKind is JsonValueKind.True or JsonValueKind.False
+            ? value.GetBoolean() : fallback;
+
+    // Utf8JsonWriter rejects NaN and infinity; a failed residual is reported as -1.
+    private static double Finite(double value) => double.IsFinite(value) ? value : -1;
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+}
