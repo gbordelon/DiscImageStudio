@@ -47,7 +47,26 @@ say "Checking the CLI"
 "$CLI_DIR/disc-image-studio" --help | tee /tmp/dis-help.txt
 grep -q calib-fit /tmp/dis-help.txt || { echo "calib-* commands missing from the build" >&2; exit 1; }
 
-mkdir -p "$WORK"
+say "Preparing the work folder $WORK"
+# Warn when the folder would land on the SD card: 4.4 GB ISOs wear it out quickly.
+parent="$WORK"
+while [[ ! -e "$parent" ]]; do parent="$(dirname "$parent")"; done
+source_dev="$(findmnt -n -o SOURCE -T "$parent" || true)"
+mount_point="$(findmnt -n -o TARGET -T "$parent" || true)"
+echo "It will live on $source_dev (mounted at $mount_point)."
+if [[ "$source_dev" == *mmcblk* ]]; then
+  echo "WARNING: that is the SD card. Mount the USB SSD first (for example at /mnt/ssd) and re-run with WORK=/mnt/ssd/dis-work,"
+  echo "or answer y to continue on the SD card anyway. Continue? [y/N]"
+  read -r answer || answer=n
+  [[ "$answer" =~ ^[Yy] ]] || exit 1
+fi
+if ! mkdir -p "$WORK" 2>/dev/null; then
+  # e.g. /mnt/ssd is owned by root: create it with sudo and hand it to this user.
+  sudo mkdir -p "$WORK"
+  sudo chown "$USER:$(id -gn)" "$WORK"
+fi
+[[ -w "$WORK" ]] || { echo "$WORK is not writable by $USER" >&2; exit 1; }
+
 say "Optional: run the DVD engine self-test now (a few minutes on a Pi 5)? [y/N]"
 read -r answer || answer=n
 if [[ "$answer" =~ ^[Yy] ]]; then "$CLI_DIR/disc-image-studio" selftest; fi
