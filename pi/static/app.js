@@ -453,12 +453,18 @@ const Calib = (() => {
     $("nHole").textContent = pts.hole.length;
     $("nCurve").textContent = pts.curve.length;
     $("fitBtn").disabled = !matrix || pts.curve.length < 12;
+    const needOuter = Math.max(0, 5 - pts.outer.length), needHole = Math.max(0, 5 - pts.hole.length);
+    const edgesReady = !!photo && !needOuter && !needHole;
+    const rectifyButton = $("rectifyBtn");
+    rectifyButton.disabled = !edgesReady;
+    rectifyButton.textContent = edgesReady ? (matrix ? "Rectify again" : "Rectify")
+      : `Rectify (needs ${[needOuter && `${needOuter} more outer`, needHole && `${needHole} more hole`].filter(Boolean).join(", ")})`;
     const m = mode();
-    $("calibHint").textContent = !photo ? "Upload a photo of the burned target first."
-      : m === "outer" ? "Click 8–16 points spread around the disc's physical outer edge (not the burned area, not the clear rim's shadow)."
-      : m === "hole" ? "Click 6–12 points around the edge of the centre hole itself (not the printed or clear hub ring)."
-      : !matrix ? "Rectify first: curve points are measured in disc millimetres."
-      : "Click along ONE crosshair arm from the inside out — at least 12 points, covering inner, middle and outer parts (60 % of the ring or more).";
+    $("calibHint").textContent = !photo ? "Step 1: upload a photo of the burned target (file picker above)."
+      : m === "outer" ? `Step 2 · Outer edge: click 8–16 points spread all the way around the disc's physical outer edge (not the burned area or a shadow).${needOuter ? ` ${needOuter} more needed.` : " Enough — switch to Centre hole."}`
+      : m === "hole" ? `Step 3 · Centre hole: click 6–12 points around the edge of the hole itself (not the printed or clear hub ring).${needHole ? ` ${needHole} more needed.` : " Enough — press Rectify."}`
+      : !matrix ? `Curve points come after rectifying. First select Outer edge and Centre hole above and place at least 5 points on each (now ${pts.outer.length} and ${pts.hole.length}), then press Rectify.`
+      : "Step 5 · Click along ONE crosshair arm from the inside out — at least 12 points, covering inner, middle and outer parts (60 % of the ring or more). Then press Reverse-infer parameters below.";
     renderSteps();
   }
 

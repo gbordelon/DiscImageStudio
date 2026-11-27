@@ -140,13 +140,13 @@
           <button id="zoomFit" class="ghost">Fit view</button>
           <label class="check"><input type="checkbox" id="showRect" disabled> Show rectified</label>
         </div>
-        <p id="calibHint" class="muted"></p>
-        <div id="canvasWrap"><canvas id="calibCanvas"></canvas></div>
-        <p class="muted">Click to add a point · drag a point to move it · wheel to zoom · drag empty space (or hold Shift) to pan.</p>
         <div class="row">
-          <button id="rectifyBtn">Rectify from edges</button>
+          <button id="rectifyBtn" class="primary" disabled>Rectify</button>
           <span id="rectifyInfo" class="muted"></span>
         </div>
+        <p id="calibHint" class="hint"></p>
+        <div id="canvasWrap"><canvas id="calibCanvas"></canvas></div>
+        <p class="muted">Click to add a point · drag a point to move it · wheel to zoom · drag empty space (or hold Shift) to pan.</p>
         <div class="row">
           <label class="check"><input type="checkbox" id="fitPitch" checked> Fit cubic pitch</label>
           <button id="fitBtn" class="primary" disabled>Reverse-infer parameters</button>
