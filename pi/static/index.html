@@ -73,14 +73,46 @@
         <p class="muted">SVG files are rasterised in the browser at 2048 px. Simple, high-contrast art reads best.</p>
         <div class="editor">
           <div class="editorView">
-            <canvas id="editCanvas" width="640" height="640"></canvas>
             <div class="row">
-              <label><input type="radio" name="editView" value="tone" checked> Disc preview (tones)</label>
-              <label><input type="radio" name="editView" value="source"> Picture only</label>
+              <span>Layout</span>
+              <div class="seg" role="group" aria-label="Layout" id="layoutSeg">
+                <button data-grid="1x1" aria-pressed="true">Single</button>
+                <button data-grid="2x3">2 × 3</button>
+                <button data-grid="3x2">3 × 2</button>
+                <button data-grid="3x3">3 × 3</button>
+              </div>
+              <span class="muted" id="layoutSize"></span>
             </div>
-            <p class="muted" id="editInfo">Drag the picture to move it · wheel or slider to zoom. The bright ring is the area that gets written.</p>
+            <div id="editScroll"><canvas id="editCanvas" width="640" height="640"></canvas></div>
+            <div class="row">
+              <label><input type="radio" name="editView" value="tone" checked> Tones</label>
+              <label><input type="radio" name="editView" value="source"> Picture only</label>
+              <span class="divider"></span>
+              <label><input type="radio" name="editScale" value="fit" checked> Fit</label>
+              <label><input type="radio" name="editScale" value="full"> Full size (1:1)</label>
+            </div>
+            <p class="muted" id="editInfo">Drag the picture to move it · wheel or slider to zoom.</p>
+            <p id="editRes" class="muted"></p>
           </div>
           <div class="editorControls">
+            <div id="layoutControls" class="hidden">
+              <h3>Layout</h3>
+              <label>Spacing between discs <span id="gapVal">20 mm</span><input type="range" id="editGap" min="0" max="80" step="1" value="20"></label>
+              <div class="row">
+                <label>Exact <input type="number" id="editGapNum" min="0" max="200" step="0.5" value="20"> mm</label>
+                <span class="muted">edge to edge, rows and columns</span>
+              </div>
+              <div class="row">
+                <label>Wall <select id="editWall"><option value="#2a2c31">Charcoal</option><option value="#f7f7f5">White</option><option value="#8a6a4a">Wood</option></select></label>
+                <label class="check"><input type="checkbox" id="editMarks" checked> Alignment marks</label>
+              </div>
+              <p class="muted">An alignment mark is a small wedge burned at each disc's 12 o'clock edge. The drive starts writing at a random rotation, so turn each disc on the wall until its mark points up.</p>
+              <div id="discPanel" class="sub hidden">
+                <b id="discTitle">Disc</b>
+                <label class="check"><input type="checkbox" id="discInclude" checked> Include in the batch</label>
+              </div>
+            </div>
+            <h3>Picture</h3>
             <label>Rotate <span id="rotVal">0°</span><input type="range" id="editRot" min="-180" max="180" step="1" value="0"></label>
             <div class="row">
               <button class="ghost" data-rot="-90">↺ 90°</button>
@@ -100,10 +132,17 @@
               <label>Dither <input type="number" id="genDither" min="0" max="1" step="0.05" value="0"></label>
             </div>
             <label>Brightness <span id="brightVal">0</span><input type="range" id="genBright" min="-64" max="64" step="1" value="0"></label>
-            <p class="muted">Brightness moves the black/white threshold, so it changes mid-greys only. Pure black and white parts stay as they are.</p>
-            <div class="row">
+            <p class="muted">Brightness moves the black/white threshold, so it changes mid-greys only.</p>
+            <div id="singleSave" class="row">
               <button id="editReset" class="ghost">Reset</button>
               <button id="editSave" class="primary">Save edited picture</button>
+            </div>
+            <div id="layoutSave" class="hidden">
+              <label>Layout name <input id="layoutName" placeholder="wall-sunset"></label>
+              <div class="row">
+                <button id="editReset2" class="ghost">Reset</button>
+                <button id="layoutMake" class="primary">Make disc images</button>
+              </div>
             </div>
             <p class="muted" id="editSaved"></p>
           </div>
@@ -132,16 +171,41 @@
           <label>Volume label <input id="genLabel" maxlength="32"></label>
         </div>
         <p class="muted">Generation uses the picture selected in step 1 and the tone settings beside the editor. Save your edits first.</p>
-        <div class="row">
+        <div class="row" id="singleActions">
           <button id="previewBtn">Projection preview</button>
           <button id="generateBtn" class="primary">Generate ISO</button>
         </div>
+        <p class="warn hidden" id="layoutActionsNote">In a layout, use “Make disc images” beside the editor: it crops one picture per disc and queues them all.</p>
       </div>
       <div class="card">
         <h2>Previews</h2>
         <div class="previews">
           <figure><img id="projImg" alt=""><figcaption>Projection</figcaption></figure>
           <figure><img id="readbackImg" alt=""><figcaption>Simulated read-back</figcaption></figure>
+        </div>
+      </div>
+      <div class="card wide hidden" id="layoutOut">
+        <div class="row">
+          <h2 style="margin:0">Layouts</h2>
+          <label>Layout <select id="layoutPick"></select></label>
+          <span class="muted" id="layoutMeta"></span>
+        </div>
+        <div class="bar"><i id="layoutBar" style="width:0%"></i></div>
+        <div class="layoutOut">
+          <table id="layoutTable"></table>
+          <div>
+            <h3>Where each disc goes</h3>
+            <div id="layoutMap"></div>
+            <p class="muted">Write each disc's position on its clear hub with a marker. Turn each disc until its alignment mark points to 12 o'clock.</p>
+            <div class="row">
+              <button id="layoutBurnNext" class="primary">Burn next disc</button>
+              <button id="layoutTemplate">Mounting template (SVG, 1:1)</button>
+            </div>
+            <div class="row">
+              <button id="layoutOpen" class="ghost">Open in editor</button>
+              <button id="layoutDelete" class="ghost danger">Forget layout</button>
+            </div>
+          </div>
         </div>
       </div>
     </div>

@@ -41,7 +41,7 @@ IMAGE_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tga", ".psd", ".hdr"}
 MAX_IMAGE_BYTES = 64 * 1024 * 1024
 MAX_ISO_BYTES = 9 * 1024 * 1024 * 1024
 MAX_JSON_BYTES = 4 * 1024 * 1024
-SUBDIRS = ("uploads", "isos", "previews", "calib", "data", "logs")
+SUBDIRS = ("uploads", "isos", "previews", "calib", "data", "logs", "layouts")
 
 
 # --------------------------------------------------------------------------- config
@@ -790,6 +790,79 @@ def read_json(path: Path):
         return None
 
 
+# --------------------------------------------------------------------------- layouts
+
+LAYOUT_GRIDS = {(1, 1), (2, 3), (3, 2), (3, 3)}
+
+
+def save_layout(body: dict) -> dict:
+    """A multi-disc layout: the editor state plus one entry per disc. Pictures and ISOs
+    are ordinary uploads/ and isos/ files; this only records how they belong together."""
+    name = safe_name(body.get("name"), "layout name")
+    rows = integer(body.get("rows"), "rows", 1, 3)
+    cols = integer(body.get("cols"), "cols", 1, 3)
+    if (rows, cols) not in LAYOUT_GRIDS:
+        raise ApiError(400, "Layout must be 1x1, 2x3, 3x2 or 3x3.")
+    gap = num(body.get("gapMm", 0), "gapMm", 0, 200)
+    discs = body.get("discs")
+    if not isinstance(discs, list) or len(discs) != rows * cols:
+        raise ApiError(400, "discs must list every position of the grid.")
+    clean = []
+    for disc in discs:
+        if not isinstance(disc, dict):
+            raise ApiError(400, "Each disc must be an object.")
+        disc_id = str(disc.get("id", ""))
+        if not re.fullmatch(r"[A-C][1-3]", disc_id):
+            raise ApiError(400, "Disc ids are A1 to C3.")
+        entry = {"id": disc_id, "included": bool(disc.get("included", True)),
+                 "xMm": num(disc.get("xMm", 0), "xMm", -500, 500), "yMm": num(disc.get("yMm", 0), "yMm", -500, 500)}
+        for key, folder in (("picture", "uploads"), ("iso", "isos")):
+            if disc.get(key):
+                entry[key] = safe_name(disc[key], key)
+        clean.append(entry)
+    layout = {
+        "name": name, "rows": rows, "cols": cols, "gapMm": gap, "saved": time.time(),
+        "family": disc_family(body), "image": safe_name(body["image"], "image") if body.get("image") else None,
+        "presetId": str(body.get("presetId") or "")[:100],
+        "geometry": disc_geometry(body.get("geometry") or {}) if body.get("geometry") else None,
+        "tone": body.get("tone") if isinstance(body.get("tone"), dict) else {},
+        "editor": body.get("editor") if isinstance(body.get("editor"), dict) else {},
+        "discs": clean,
+    }
+    text = json.dumps(layout, indent=2)
+    if len(text) > 256 * 1024:
+        raise ApiError(413, "Layout record too large.")
+    inside(CFG.dir("layouts"), name + ".json").write_text(text)
+    return layout
+
+
+def list_layouts() -> list[dict]:
+    items = []
+    for path in sorted(CFG.dir("layouts").glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+        layout = read_json(path)
+        if isinstance(layout, dict):
+            items.append(layout)
+    return items
+
+
+def burn_history() -> list[dict]:
+    """Finished burns from the burn log (newest last), for per-disc 'burned' status."""
+    entries = []
+    try:
+        lines = (CFG.dir("logs") / "burns.jsonl").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return entries
+    for line in lines[-2000:]:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        entries.append({"iso": record.get("iso"), "finished": record.get("finished"),
+                        "dryRun": bool(record.get("dryRun")), "speed": record.get("speed"),
+                        "actualSpeed": record.get("actualSpeed")})
+    return entries
+
+
 # --------------------------------------------------------------------------- files
 
 def list_files() -> dict:
@@ -983,6 +1056,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             presets = [p for p in user_presets() if p.get("id") != parts[1]]
             user_presets_path().write_text(json.dumps(presets, indent=2))
             return self._json({"ok": True})
+        if head == "layouts":
+            if method == "GET" and len(parts) == 1:
+                return self._json(list_layouts())
+            if method == "POST" and len(parts) == 1:
+                return self._json(save_layout(self._body_json()))
+            if method == "DELETE" and len(parts) == 2:
+                inside(CFG.dir("layouts"), safe_name(parts[1], "layout name") + ".json").unlink(missing_ok=True)
+                return self._json({"ok": True})
+        if method == "GET" and head == "burns":
+            return self._json(burn_history())
         if method == "GET" and head == "files":
             return self._json(list_files())
         if method == "DELETE" and head == "files":

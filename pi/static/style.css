@@ -80,6 +80,21 @@ table.edges { margin: 8px 0; max-width: 560px; } table.edges th { font-weight: 5
 .card.wide { grid-column: 1 / -1; }
 .editor { display: grid; grid-template-columns: minmax(0, 640px) minmax(260px, 1fr); gap: 18px; align-items: start; }
 @media (max-width: 900px) { .editor { grid-template-columns: 1fr; } }
-.editorView canvas { width: 100%; max-width: 640px; aspect-ratio: 1; background: #111; border-radius: 8px; cursor: grab; touch-action: none; display: block; }
-.editorView canvas:active { cursor: grabbing; }
 .editorControls input[type=range] { width: 100%; display: block; margin-top: 4px; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
+.seg button { border: 0; border-radius: 0; border-right: 1px solid var(--line); background: var(--card); padding: 6px 12px; }
+.seg button:last-child { border-right: 0; }
+.seg button[aria-pressed=true] { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.divider { width: 1px; height: 18px; background: var(--line); }
+#editScroll { max-width: 640px; max-height: 78vh; overflow: auto; background: #111; border-radius: 8px; }
+#editScroll.full { max-width: none; }
+#editScroll canvas { display: block; cursor: grab; touch-action: none; }
+#editScroll canvas:active { cursor: grabbing; }
+.layoutOut { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 20px; align-items: start; }
+@media (max-width: 900px) { .layoutOut { grid-template-columns: 1fr; } }
+#layoutMap { display: grid; gap: 6px; background: #2a2c31; padding: 10px; border-radius: 8px; max-width: 240px; }
+#layoutMap div { aspect-ratio: 1; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-weight: 650; font-size: 13px; }
+.chip { padding: 2px 9px; border-radius: 999px; font-size: 12px; white-space: nowrap; }
+.chip.burned { background: #e3f3e8; color: #1f6a35; } .chip.ready { background: #eaf0ff; color: #2456d6; }
+.chip.busy { background: #fff3e0; color: #8a4b00; } .chip.todo { background: #f0f0ec; color: #55595f; } .chip.off { background: none; color: var(--muted); }
+#layoutTable img { width: 44px; height: 44px; border-radius: 50%; object-fit: cover; display: block; background: #ddd; }

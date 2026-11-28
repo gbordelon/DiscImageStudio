@@ -159,11 +159,12 @@ async function refreshJobs() {
       const waiter = S.waiters.get(job.id);
       S.waiters.delete(job.id);
       if (waiter) guard(waiter)(job);
-      refreshFiles().catch(() => {});
+      refreshFiles().then(() => Layouts.refresh()).catch(() => {});
     }
     S.lastJobStatus.set(job.id, job.status);
   }
   renderJobs();
+  Layouts.render();
   if (S.selectedJob) {
     const full = await api("GET", "jobs/" + S.selectedJob).catch(() => null);
     $("jobLog").textContent = full ? full.log.join("\n") : "";
@@ -374,21 +375,48 @@ async function generateIso() {
 }
 
 // ------------------------------------------------------------------ picture editor
-// Client-side composition on the disc. "Save edited picture" bakes rotation, zoom, offset,
-// mirror, inversion and background into a square PNG laid out the way the engines map a
-// picture: the square spans ±R mm around the disc centre, where R is the DVD outer radius,
-// or for CD the radius where the usable sectors end. Tone (levels, dither, brightness) is
-// not baked in: the engine applies it, and the "Disc preview" here only approximates it.
+// Composition in disc millimetres. World origin = the centre of the layout (the disc
+// centre for a single disc), x right, y down. Each disc's picture is a square crop of
+// ±R mm around its centre, where R is how the engines sample a picture: the DVD outer
+// radius, or for CD the radius where the usable sectors end. Tone (levels, dither,
+// brightness) is applied by the engine; the "Tones" view only approximates it.
 const Editor = (() => {
+  const DISC_MM = 120, HOLE_R = 7.5, DISC_R = 60, MARGIN_MM = 8;
+  const MM_PER_CSS_PX = 25.4 / 96;      // CSS reference pixel: 1/96 inch
+  const GRIDS = { "1x1": [1, 1], "2x3": [2, 3], "3x2": [3, 2], "3x3": [3, 3] };
   const canvas = $("editCanvas");
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  const VIEW_R = 61;           // mm shown from the centre to the canvas edge
   let img = null, inverted = null, name = "";
-  let st = defaults();
-  let drag = null, pending = 0;
+  let st = null;
+  st = defaults();
+  let drag = null, pending = 0, view = null, selected = null;
 
-  function defaults() { return { rot: 0, zoomLog: 0, x: 0, y: 0, mirror: false, invert: false, bg: $("editBg").value || "#ffffff" }; }
+  function defaults() {
+    return {
+      rot: 0, zoomLog: 0, x: 0, y: 0, mirror: false, invert: false, bg: $("editBg").value || "#ffffff",
+      grid: st?.grid || "1x1", gap: st?.gap ?? 20, marks: st?.marks ?? true, wall: st?.wall || "#2a2c31",
+      excluded: [],
+    };
+  }
   const zoom = () => Math.pow(2, st.zoomLog);
+  const isLayout = () => st.grid !== "1x1";
+  const letters = "ABC";
+
+  function discs() {
+    const [rows, cols] = GRIDS[st.grid];
+    const pitch = DISC_MM + st.gap, out = [];
+    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+      const id = `${letters[r]}${c + 1}`;
+      out.push({ id, row: r, col: c, x: (c - (cols - 1) / 2) * pitch, y: (r - (rows - 1) / 2) * pitch,
+                 included: !st.excluded.includes(id) });
+    }
+    return out;
+  }
+
+  function extent() {
+    const [rows, cols] = GRIDS[st.grid];
+    return { w: cols * DISC_MM + (cols - 1) * st.gap, h: rows * DISC_MM + (rows - 1) * st.gap, rows, cols };
+  }
 
   function geometry() {
     const form = $("genGeometry");
@@ -396,9 +424,15 @@ const Editor = (() => {
     const family = form.dataset.family || "dvd";
     const ri = get("innerRadiusMm") || 24, ro = get("outerRadiusMm") || 58;
     const total = get("totalSectors") || 1, usable = get("usableSectors") || total;
-    // Constant-pitch approximation of where the written area ends.
     const end = Math.sqrt(ri * ri + (ro * ro - ri * ri) * Math.min(1, usable / total));
     return { family, ri, end, imageR: family === "cd" ? end : ro };
+  }
+
+  // The box the picture covers at 100% zoom: one disc's sampling square, or the whole layout.
+  function fitBox(geo) {
+    if (!isLayout()) return { w: 2 * geo.imageR, h: 2 * geo.imageR };
+    const e = extent();
+    return { w: e.w, h: e.h };
   }
 
   function source() {
@@ -419,114 +453,280 @@ const Editor = (() => {
     return inverted;
   }
 
-  // Draw background + transformed picture into a square of n px spanning ±r mm.
-  function drawPicture(g2, n, r, geo) {
+  // mm of disc per source pixel at the current zoom (the picture covers the fit box).
+  function mmPerSourcePx(geo) {
+    const pic = source();
+    if (!pic) return null;
+    const box = fitBox(geo);
+    const w = pic.naturalWidth || pic.width, h = pic.naturalHeight || pic.height;
+    return Math.min(box.w / w, box.h / h) / zoom();
+  }
+
+  // Draw background + picture + alignment marks into a canvas w×h px whose centre is the
+  // world point (cx, cy) mm, at s px per mm.
+  function drawWorld(g2, w, h, s, cx, cy, geo, marks) {
     g2.save();
+    g2.setTransform(1, 0, 0, 1, 0, 0);
     g2.fillStyle = st.bg;
-    g2.fillRect(0, 0, n, n);
+    g2.fillRect(0, 0, w, h);
     const pic = source();
     if (pic) {
-      const s = n / (2 * r);
-      g2.translate(n / 2 + st.x * s, n / 2 + st.y * s);
+      g2.translate(w / 2 + (st.x - cx) * s, h / 2 + (st.y - cy) * s);
       g2.rotate(st.rot * Math.PI / 180);
       g2.scale(st.mirror ? -1 : 1, 1);
-      const w = pic.naturalWidth || pic.width, h = pic.naturalHeight || pic.height;
-      const fit = (2 * geo.imageR * s) / Math.min(w, h) * zoom();
-      g2.scale(fit, fit);
+      const pw = pic.naturalWidth || pic.width, ph = pic.naturalHeight || pic.height;
+      const k = mmPerSourcePx(geo) * s;
+      g2.scale(k, k);
       g2.imageSmoothingEnabled = true;
       g2.imageSmoothingQuality = "high";
-      g2.drawImage(pic, -w / 2, -h / 2);
+      g2.drawImage(pic, -pw / 2, -ph / 2);
     }
+    g2.restore();
+    if (marks) {
+      for (const d of discs()) drawMark(g2, w, h, s, cx, cy, d, geo);
+    }
+  }
+
+  // A black wedge with a white edge, pointing at the centre from the 12 o'clock end of the
+  // written area, so it reads on light and dark pictures alike.
+  function drawMark(g2, w, h, s, cx, cy, d, geo) {
+    const px = (x, y) => [w / 2 + (x - cx) * s, h / 2 + (y - cy) * s];
+    const tip = px(d.x, d.y - (geo.end - 7)), a = px(d.x - 3, d.y - (geo.end - 0.6)), b = px(d.x + 3, d.y - (geo.end - 0.6));
+    g2.save();
+    g2.beginPath(); g2.moveTo(...tip); g2.lineTo(...a); g2.lineTo(...b); g2.closePath();
+    g2.lineJoin = "round"; g2.lineWidth = Math.max(1, 1.2 * s); g2.strokeStyle = "#fff"; g2.stroke();
+    g2.fillStyle = "#000"; g2.fill();
     g2.restore();
   }
 
-  // Deterministic per-pixel phase in [0,1), standing in for the engine's per-byte dither phase.
   const phase = (x, y) => {
-    let h = (x * 374761393 + y * 668265263) | 0;
-    h = Math.imul(h ^ (h >>> 13), 1274126177);
-    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+    let hsh = (x * 374761393 + y * 668265263) | 0;
+    hsh = Math.imul(hsh ^ (hsh >>> 13), 1274126177);
+    return ((hsh ^ (hsh >>> 16)) >>> 0) / 4294967296;
   };
+  const hex = (c) => [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16));
+
+  function layoutView() {
+    const e = extent(), full = radioValue("editScale") === "full";
+    const ratio = Math.min(2, window.devicePixelRatio || 1);
+    const wMm = e.w + 2 * MARGIN_MM, hMm = e.h + 2 * MARGIN_MM;
+    let cssW, cssH;
+    if (full) { cssW = wMm / MM_PER_CSS_PX; cssH = hMm / MM_PER_CSS_PX; }
+    else {
+      const box = Math.min(640, $("editScroll").parentElement.clientWidth || 640);
+      const k = box / Math.max(wMm, hMm);
+      cssW = wMm * k; cssH = hMm * k;
+    }
+    const w = Math.round(cssW * ratio), h = Math.round(cssH * ratio);
+    return { w, h, cssW, cssH, s: w / wMm, full };
+  }
 
   function render() {
     pending = 0;
-    const n = canvas.width, geo = geometry();
-    drawPicture(ctx, n, VIEW_R, geo);
+    const geo = geometry();
+    view = layoutView();
+    const { w, h, s } = view;
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    canvas.style.width = `${view.cssW}px`; canvas.style.height = `${view.cssH}px`;
+    $("editScroll").classList.toggle("full", view.full);
+    const marks = isLayout() && st.marks;
+    drawWorld(ctx, w, h, s, 0, 0, geo, marks);
+
     const tone = radioValue("editView") === "tone";
-    const data = ctx.getImageData(0, 0, n, n), px = data.data;
+    const data = ctx.getImageData(0, 0, w, h), px = data.data;
     const levels = geo.family === "cd" ? Number($("genLevels").value) : 2;
     const dither = Math.min(1, Math.max(0, Number($("genDither").value) || 0));
     const bright = Number($("genBright").value) || 0;
-    const mmPerPx = (2 * VIEW_R) / n, c = n / 2;
-    for (let y = 0; y < n; y++) {
-      const ym = (y + 0.5 - c) * mmPerPx;
-      for (let x = 0; x < n; x++) {
-        const xm = (x + 0.5 - c) * mmPerPx, r = Math.hypot(xm, ym), i = (y * n + x) * 4;
-        const inRing = r >= geo.ri && r <= geo.end;
-        if (tone && inRing) {
-          const gray = 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2];
+    const [wr, wg, wb] = hex(st.wall), silver = [201, 204, 209];
+    const { rows, cols } = extent(), pitch = DISC_MM + st.gap;
+    const included = discs().map((d) => d.included);
+    for (let y = 0; y < h; y++) {
+      const ym = (y + 0.5 - h / 2) / s;
+      const r0 = Math.min(rows - 1, Math.max(0, Math.round(ym / pitch + (rows - 1) / 2)));
+      const dy = ym - (r0 - (rows - 1) / 2) * pitch;
+      for (let x = 0; x < w; x++) {
+        const xm = (x + 0.5 - w / 2) / s;
+        const c0 = Math.min(cols - 1, Math.max(0, Math.round(xm / pitch + (cols - 1) / 2)));
+        const dx = xm - (c0 - (cols - 1) / 2) * pitch;
+        const r = Math.hypot(dx, dy), i = (y * w + x) * 4;
+        let R = px[i], G = px[i + 1], B = px[i + 2];
+        if (r > DISC_R || r < HOLE_R) {
+          // Wall (or the hole): the picture only faintly, to show what falls in the gaps.
+          const k = r < HOLE_R ? 0 : 0.16;
+          R = R * k + wr * (1 - k); G = G * k + wg * (1 - k); B = B * k + wb * (1 - k);
+        } else if (r < geo.ri || r > geo.end) {
+          const k = tone ? 0.1 : 0.45;   // unwritten hub and rim
+          R = R * k + silver[0] * (1 - k); G = G * k + silver[1] * (1 - k); B = B * k + silver[2] * (1 - k);
+        } else if (tone) {
+          const gray = 0.299 * R + 0.587 * G + 0.114 * B;
           const adj = Math.min(255, Math.max(0, gray + bright));
           let out;
-          if (levels === 4) {
-            const level = Math.min(3, Math.max(0, Math.floor(adj / 85 + 0.5 + dither * (phase(x, y) - 0.5))));
-            out = level * 85;
-          } else {
-            out = adj >= 128 + dither * 255 * (phase(x, y) - 0.5) ? 255 : 0;
-          }
-          px[i] = px[i + 1] = px[i + 2] = out;
-        } else if (!inRing) {
-          // Not written: show the picture faintly so its placement stays visible.
-          const k = r > 60 || r < 7.5 ? 0.12 : 0.3;
-          px[i] = px[i] * k + 20 * (1 - k); px[i + 1] = px[i + 1] * k + 20 * (1 - k); px[i + 2] = px[i + 2] * k + 22 * (1 - k);
+          if (levels === 4) out = Math.min(3, Math.max(0, Math.floor(adj / 85 + 0.5 + dither * (phase(x, y) - 0.5)))) * 85;
+          else out = adj >= 128 + dither * 255 * (phase(x, y) - 0.5) ? 255 : 0;
+          R = G = B = out;
         }
+        if (!included[r0 * cols + c0] && r <= DISC_R) {
+          R = R * 0.35 + wr * 0.65; G = G * 0.35 + wg * 0.65; B = B * 0.35 + wb * 0.65;
+        }
+        px[i] = R; px[i + 1] = G; px[i + 2] = B;
       }
     }
     ctx.putImageData(data, 0, 0);
-    const ring = (radius, color, dash) => {
-      ctx.beginPath(); ctx.arc(c, c, radius / mmPerPx, 0, Math.PI * 2);
-      ctx.strokeStyle = color; ctx.setLineDash(dash); ctx.lineWidth = 1; ctx.stroke(); ctx.setLineDash([]);
-    };
-    ring(60, "rgba(255,255,255,.5)", [4, 4]); ring(7.5, "rgba(255,255,255,.5)", [4, 4]);
-    ring(geo.ri, "rgba(80,200,255,.8)", []); ring(geo.end, "rgba(80,200,255,.8)", []);
-    if (!img) {
-      ctx.fillStyle = "#aaa"; ctx.font = "15px system-ui"; ctx.textAlign = "center";
-      ctx.fillText("Upload or pick a picture", c, c);
-      ctx.textAlign = "start";
+    drawOverlays(geo);
+    updateReadouts(geo);
+  }
+
+  function drawOverlays(geo) {
+    const { w, h, s } = view;
+    const P = (x, y) => [w / 2 + x * s, h / 2 + y * s];
+    const ratio = Math.min(2, window.devicePixelRatio || 1);
+    ctx.save();
+    for (const d of discs()) {
+      const [cx, cy] = P(d.x, d.y);
+      ctx.beginPath(); ctx.arc(cx, cy, DISC_R * s, 0, Math.PI * 2);
+      ctx.strokeStyle = "rgba(255,255,255,.35)"; ctx.lineWidth = ratio; ctx.stroke();
+      if (!isLayout()) {
+        for (const [radius, color] of [[geo.ri, "rgba(80,200,255,.8)"], [geo.end, "rgba(80,200,255,.8)"]]) {
+          ctx.beginPath(); ctx.arc(cx, cy, radius * s, 0, Math.PI * 2); ctx.strokeStyle = color; ctx.stroke();
+        }
+      } else {
+        ctx.font = `600 ${Math.max(11 * ratio, 4.5 * s)}px system-ui`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.fillStyle = d.included ? "#3a3d42" : "#888";
+        ctx.fillText(d.included ? d.id : `${d.id} off`, cx, cy + 15 * s);
+      }
+      if (selected === d.id) {
+        ctx.beginPath(); ctx.arc(cx, cy, (DISC_R + 1.5) * s, 0, Math.PI * 2);
+        ctx.strokeStyle = "#ff7a00"; ctx.lineWidth = 2.5 * ratio; ctx.stroke();
+      }
     }
+    if (isLayout() && extent().cols > 1) {
+      // Spacing dimension between the first two discs of the top row.
+      const d = discs(), y = d[0].y - DISC_R + 12;
+      const [x1, yy] = P(d[0].x + DISC_R, y), [x2] = P(d[1].x - DISC_R, y);
+      ctx.strokeStyle = "#7fb2ff"; ctx.fillStyle = "#9cc2ff"; ctx.lineWidth = ratio;
+      ctx.beginPath(); ctx.moveTo(x1, yy); ctx.lineTo(x2, yy);
+      ctx.moveTo(x1, yy - 5 * ratio); ctx.lineTo(x1, yy + 5 * ratio); ctx.moveTo(x2, yy - 5 * ratio); ctx.lineTo(x2, yy + 5 * ratio); ctx.stroke();
+      ctx.font = `${11 * ratio}px system-ui`; ctx.textAlign = "center"; ctx.textBaseline = "bottom";
+      ctx.fillText(`${st.gap} mm`, (x1 + x2) / 2, yy - 7 * ratio);
+    }
+    if (!img) {
+      ctx.fillStyle = "#aaa"; ctx.font = `${15 * ratio}px system-ui`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText("Upload or pick a picture", w / 2, h / 2);
+    }
+    ctx.restore();
+  }
+
+  function updateReadouts(geo) {
+    const e = extent();
     $("rotVal").textContent = `${st.rot}°`;
     $("zoomVal").textContent = `${Math.round(zoom() * 100)}%`;
-    $("brightVal").textContent = String(bright);
-    $("editInfo").textContent = `Written ring ${geo.ri.toFixed(1)}–${geo.end.toFixed(1)} mm (blue). The picture's shorter side spans ±${geo.imageR.toFixed(1)} mm at 100% zoom. Drag to move · wheel to zoom.`;
+    $("brightVal").textContent = String(Number($("genBright").value) || 0);
+    $("gapVal").textContent = `${st.gap} mm`;
+    $("layoutSize").textContent = isLayout()
+      ? `${e.w.toFixed(0)} × ${e.h.toFixed(0)} mm · ${(e.w / 25.4).toFixed(1)} × ${(e.h / 25.4).toFixed(1)} in`
+      : "";
+    $("editInfo").textContent = (view.full
+      ? "Full size: 1 mm on screen ≈ 1 mm on the disc (assumes 96 CSS px per inch; screens vary a little). Scroll to look around. "
+      : "") + (isLayout()
+      ? "Drag to move the picture across the wall · wheel to zoom · click a disc to select it."
+      : `Written ring ${geo.ri.toFixed(1)}–${geo.end.toFixed(1)} mm (blue). Drag to move · wheel to zoom.`);
+    const mm = mmPerSourcePx(geo);
+    if (mm) {
+      const perMm = 1 / mm, dpi = perMm * 25.4;
+      const low = perMm < 4;
+      $("editRes").className = low ? "warn" : "muted";
+      $("editRes").textContent = `Picture resolution on the disc: ${perMm.toFixed(1)} px/mm (${Math.round(dpi)} dpi).`
+        + (low ? " That is low: edges will look soft. Use a larger picture or zoom out, and check it in Full size." : "");
+    } else $("editRes").textContent = "";
+    const count = discs().filter((d) => d.included).length;
+    $("layoutMake").textContent = `Make ${count} disc image${count === 1 ? "" : "s"}`;
+    if (selected) {
+      const d = discs().find((x) => x.id === selected);
+      $("discPanel").classList.toggle("hidden", !d);
+      if (d) { $("discTitle").textContent = `Selected disc: ${d.id}`; $("discInclude").checked = d.included; }
+    } else $("discPanel").classList.add("hidden");
   }
 
   const schedule = () => { if (!pending) pending = requestAnimationFrame(render); };
+
+  function applyGridUi() {
+    for (const b of $("layoutSeg").querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.grid === st.grid));
+    const layout = isLayout();
+    $("layoutControls").classList.toggle("hidden", !layout);
+    $("singleSave").classList.toggle("hidden", layout);
+    $("layoutSave").classList.toggle("hidden", !layout);
+    $("singleActions").classList.toggle("hidden", layout);
+    $("layoutActionsNote").classList.toggle("hidden", !layout);
+    if (!GRIDS[st.grid] || !layout) selected = null;
+    else if (selected && !discs().some((d) => d.id === selected)) selected = null;
+  }
 
   function syncInputs() {
     $("editRot").value = st.rot; $("editZoom").value = st.zoomLog;
     $("editX").value = +st.x.toFixed(2); $("editY").value = +st.y.toFixed(2);
     $("editMirror").checked = st.mirror; $("editInvert").checked = st.invert; $("editBg").value = st.bg;
+    $("editGap").value = Math.min(80, st.gap); $("editGapNum").value = st.gap;
+    $("editMarks").checked = st.marks; $("editWall").value = st.wall;
+    applyGridUi();
   }
 
-  async function load(fileName) {
+  async function load(fileName, keepLayout = true) {
     name = fileName || "";
     inverted = null;
-    st = defaults();
+    const layout = keepLayout ? { grid: st.grid, gap: st.gap, marks: st.marks, wall: st.wall } : {};
+    st = { ...defaults(), ...layout, excluded: [] };
     syncInputs();
     $("editSaved").textContent = "";
     if (!name) { img = null; schedule(); return; }
     const next = new Image();
     await new Promise((resolve, reject) => { next.onload = resolve; next.onerror = () => reject(new Error("Could not load the picture.")); next.src = fileUrl("uploads/" + name); });
-    if (name !== fileName) return;   // a newer selection won
+    if (name !== fileName) return;
     img = next;
+    if (!$("layoutName").value) $("layoutName").value = `${name.replace(/\.[^.]+$/, "")}-wall`;
     schedule();
+  }
+
+  async function restore(layout) {
+    if (!layout.image) throw new Error("This layout has no source picture recorded.");
+    $("imageSelect").value = layout.image;
+    st = { ...defaults(), grid: `${layout.rows}x${layout.cols}`, gap: layout.gapMm, excluded: [] };
+    await load(layout.image, true);
+    st = { ...st, ...(layout.editor || {}), grid: `${layout.rows}x${layout.cols}`, gap: layout.gapMm,
+           excluded: layout.discs.filter((d) => !d.included).map((d) => d.id) };
+    inverted = null;
+    $("layoutName").value = layout.name;
+    if (layout.geometry) {
+      const family = layout.geometry.family || layout.family || "dvd";
+      document.querySelector(`input[name=genFamily][value=${family}]`).checked = true;
+      applyFamily(family, $("genPreset"), $("genGeometry"), true);
+      if (layout.presetId && presetById(layout.presetId)) $("genPreset").value = layout.presetId;
+      setGeometry($("genGeometry"), layout.geometry);
+      $("genGeometry").dataset.touched = "1";
+      updateFamilyHint();
+    }
+    if (layout.tone) {
+      $("genDither").value = layout.tone.dither ?? 0; $("genBright").value = layout.tone.brightness ?? 0;
+      if (layout.tone.levels) $("genLevels").value = String(layout.tone.levels);
+    }
+    syncInputs();
+    schedule();
+  }
+
+  // One square crop per disc, ±imageR around its centre, 2048 px.
+  function renderCrop(d, geo) {
+    const n = 2048, out = document.createElement("canvas");
+    out.width = out.height = n;
+    const g = out.getContext("2d");
+    const s = n / (2 * geo.imageR);
+    drawWorld(g, n, n, s, d.x, d.y, geo, false);
+    if (isLayout() && st.marks) drawMark(g, n, n, s, d.x, d.y, d, geo);
+    return new Promise((resolve) => out.toBlob(resolve, "image/png"));
   }
 
   async function save() {
     if (!img) throw new Error("Upload or pick a picture first.");
-    const geo = geometry(), n = 2048;
-    const out = document.createElement("canvas");
-    out.width = out.height = n;
-    drawPicture(out.getContext("2d"), n, geo.imageR, geo);
-    const blob = await new Promise((resolve) => out.toBlob(resolve, "image/png"));
+    const geo = geometry();
+    const blob = await renderCrop({ x: 0, y: 0 }, geo);
     const taken = new Set([...$("imageSelect").options].map((o) => o.value));
     const base = name.replace(/\.[^.]+$/, "").replace(/-edit(-\d+)?$/, "");
     let fileName = `${base}-edit.png`, k = 2;
@@ -534,27 +734,84 @@ const Editor = (() => {
     const result = await uploadBlob(`upload?kind=image&name=${encodeURIComponent(fileName)}`, blob);
     await refreshFiles();
     $("imageSelect").value = result.name;
-    await load(result.name);
+    await load(result.name, true);
     $("editSaved").textContent = `Saved as ${result.name} and selected for generation. It is laid out for a ${geo.family.toUpperCase()} with these disc settings (picture radius ${geo.imageR.toFixed(1)} mm).`;
     toast(`Saved ${result.name}`);
   }
 
+  async function makeLayout() {
+    if (!img) throw new Error("Upload or pick a picture first.");
+    const layoutName = safeName($("layoutName").value || `${name.replace(/\.[^.]+$/, "")}-wall`);
+    const geo = geometry(), geometryForm = readGeometry($("genGeometry"));
+    const list = discs(), todo = list.filter((d) => d.included);
+    if (!todo.length) throw new Error("Every disc is left out.");
+    const existing = new Set((S.files?.isos || []).map((i) => i.name.replace(/\.(iso|raw)$/, "")));
+    const clash = todo.filter((d) => existing.has(`${layoutName}-${d.id}`));
+    if (clash.length && !confirm(`${clash.map((d) => d.id).join(", ")} already have disc images named ${layoutName}-…\nKeep those and make only the others?`)) return;
+    const tone = {
+      dither: Number($("genDither").value), brightness: Number($("genBright").value),
+      levels: geo.family === "cd" ? Number($("genLevels").value) : 2,
+    };
+    const entries = [];
+    let made = 0;
+    for (const d of list) {
+      const entry = { id: d.id, included: d.included, xMm: d.x, yMm: d.y };
+      if (d.included) {
+        entry.picture = `${layoutName}-${d.id}.png`;
+        entry.iso = `${layoutName}-${d.id}${geo.family === "cd" ? ".raw" : ".iso"}`;
+        $("editSaved").textContent = `Cropping and uploading ${d.id}…`;
+        await uploadBlob(`upload?kind=image&name=${encodeURIComponent(entry.picture)}`, await renderCrop(d, geo));
+        if (!clash.includes(d)) {
+          await api("POST", "jobs", { type: "generate", image: entry.picture, output: `${layoutName}-${d.id}`, mode: "image",
+                                      presetId: $("genPreset").value, ...geometryForm, tone, readbackPreview: false });
+          made++;
+        }
+      }
+      entries.push(entry);
+    }
+    const [rows, cols] = GRIDS[st.grid];
+    await api("POST", "layouts", {
+      name: layoutName, rows, cols, gapMm: st.gap, family: geo.family, image: name, presetId: $("genPreset").value,
+      geometry: geometryForm, tone, discs: entries,
+      editor: { rot: st.rot, zoomLog: st.zoomLog, x: st.x, y: st.y, mirror: st.mirror, invert: st.invert, bg: st.bg,
+                marks: st.marks, wall: st.wall },
+    });
+    $("editSaved").textContent = `Layout ${layoutName}: ${todo.length} pictures saved, ${made} disc images queued. Progress is in the Layouts panel below.`;
+    toast(`${made} disc images queued`);
+    await refreshFiles();
+    await Layouts.refresh(layoutName);
+    refreshJobs();
+  }
+
+  function eventMm(e) {
+    const rect = canvas.getBoundingClientRect();
+    const k = canvas.width / rect.width;
+    return [((e.clientX - rect.left) * k - view.w / 2) / view.s, ((e.clientY - rect.top) * k - view.h / 2) / view.s];
+  }
+
   canvas.addEventListener("pointerdown", (e) => {
-    if (!img) return;
     canvas.setPointerCapture(e.pointerId);
-    drag = { x: e.clientX, y: e.clientY, sx: st.x, sy: st.y };
+    drag = { x: e.clientX, y: e.clientY, sx: st.x, sy: st.y, moved: false };
   });
   canvas.addEventListener("pointermove", (e) => {
-    if (!drag) return;
-    const mmPerScreenPx = (2 * VIEW_R) / canvas.getBoundingClientRect().width;
-    st.x = drag.sx + (e.clientX - drag.x) * mmPerScreenPx;
-    st.y = drag.sy + (e.clientY - drag.y) * mmPerScreenPx;
+    if (!drag || !img) return;
+    if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) > 3) drag.moved = true;
+    if (!drag.moved) return;
+    const rect = canvas.getBoundingClientRect(), mmPerClientPx = (canvas.width / rect.width) / view.s;
+    st.x = drag.sx + (e.clientX - drag.x) * mmPerClientPx;
+    st.y = drag.sy + (e.clientY - drag.y) * mmPerClientPx;
     $("editX").value = +st.x.toFixed(2); $("editY").value = +st.y.toFixed(2);
     schedule();
   });
-  const endDrag = () => { drag = null; };
-  canvas.addEventListener("pointerup", endDrag);
-  canvas.addEventListener("pointercancel", endDrag);
+  canvas.addEventListener("pointerup", (e) => {
+    const d = drag; drag = null;
+    if (!d || d.moved || !isLayout()) return;
+    const [xm, ym] = eventMm(e);
+    const hit = discs().find((disc) => Math.hypot(xm - disc.x, ym - disc.y) <= DISC_R);
+    selected = hit ? (selected === hit.id ? null : hit.id) : null;
+    schedule();
+  });
+  canvas.addEventListener("pointercancel", () => { drag = null; });
   canvas.addEventListener("wheel", (e) => {
     if (!img) return;
     e.preventDefault();
@@ -563,6 +820,21 @@ const Editor = (() => {
     schedule();
   }, { passive: false });
 
+  for (const b of $("layoutSeg").querySelectorAll("button")) b.addEventListener("click", () => {
+    st.grid = b.dataset.grid; st.excluded = [];
+    applyGridUi(); schedule();
+  });
+  const setGap = (value) => { st.gap = Math.min(200, Math.max(0, Number(value) || 0)); $("editGap").value = Math.min(80, st.gap); $("editGapNum").value = st.gap; schedule(); };
+  $("editGap").addEventListener("input", () => setGap($("editGap").value));
+  $("editGapNum").addEventListener("input", () => setGap($("editGapNum").value));
+  $("editMarks").addEventListener("change", () => { st.marks = $("editMarks").checked; schedule(); });
+  $("editWall").addEventListener("change", () => { st.wall = $("editWall").value; schedule(); });
+  $("discInclude").addEventListener("change", () => {
+    if (!selected) return;
+    st.excluded = st.excluded.filter((id) => id !== selected);
+    if (!$("discInclude").checked) st.excluded.push(selected);
+    schedule();
+  });
   $("editRot").addEventListener("input", () => { st.rot = Number($("editRot").value); schedule(); });
   for (const button of document.querySelectorAll("[data-rot]")) button.addEventListener("click", () => {
     st.rot = ((st.rot + Number(button.dataset.rot) + 540) % 360) - 180;
@@ -574,13 +846,130 @@ const Editor = (() => {
   $("editMirror").addEventListener("change", () => { st.mirror = $("editMirror").checked; schedule(); });
   $("editInvert").addEventListener("change", () => { st.invert = $("editInvert").checked; schedule(); });
   $("editBg").addEventListener("change", () => { st.bg = $("editBg").value; schedule(); });
-  $("editReset").addEventListener("click", () => { st = defaults(); syncInputs(); schedule(); });
+  const reset = () => {
+    const keep = { grid: st.grid, gap: st.gap, marks: st.marks, wall: st.wall, excluded: st.excluded };
+    st = { ...defaults(), ...keep }; syncInputs(); schedule();
+  };
+  $("editReset").addEventListener("click", reset);
+  $("editReset2").addEventListener("click", reset);
   $("editSave").addEventListener("click", guard(save));
+  $("layoutMake").addEventListener("click", guard(async () => {
+    $("layoutMake").disabled = true;
+    try { await makeLayout(); } finally { $("layoutMake").disabled = false; }
+  }));
   for (const id of ["genLevels", "genDither", "genBright"]) $(id).addEventListener("input", schedule);
-  for (const radio of document.querySelectorAll("input[name=editView]")) radio.addEventListener("change", schedule);
+  for (const radio of document.querySelectorAll("input[name=editView], input[name=editScale]")) radio.addEventListener("change", schedule);
   $("genGeometry").addEventListener("input", schedule);
+  window.addEventListener("resize", schedule);
 
-  return { load, refresh: schedule };
+  return { load: (n) => load(n, true), restore, refresh: schedule, discs, state: () => st };
+})();
+
+// ------------------------------------------------------------------ layout output panel
+const Layouts = (() => {
+  let list = [], burns = [];
+
+  const current = () => list.find((l) => l.name === $("layoutPick").value) || null;
+
+  function discStatus(layout, disc) {
+    if (!disc.included) return { cls: "off", text: "Left out" };
+    const path = `isos/${disc.iso}`;
+    const burned = burns.filter((b) => b.iso === path && !b.dryRun).length;
+    const job = S.jobs.find((j) => j.kind === "generate" && j.meta?.output === disc.iso && ["queued", "running"].includes(j.status));
+    const ready = (S.files?.isos || []).some((i) => i.path === path);
+    if (burned) return { cls: "burned", text: burned > 1 ? `Burned ×${burned}` : "Burned", ready, burned };
+    if (job) return { cls: "busy", text: job.status === "running" ? `Generating${job.progress != null ? ` · ${job.progress.toFixed(0)}%` : ""}` : "Queued" };
+    if (ready) return { cls: "ready", text: "Ready to burn", ready };
+    const failed = S.jobs.find((j) => j.kind === "generate" && j.meta?.output === disc.iso && j.status === "failed");
+    return failed ? { cls: "todo", text: "Generation failed" } : { cls: "todo", text: "Not generated" };
+  }
+
+  function render() {
+    $("layoutOut").classList.toggle("hidden", !list.length);
+    const layout = current();
+    if (!layout) return;
+    const rows = layout.discs.map((d) => ({ d, s: discStatus(layout, d) }));
+    const included = rows.filter((r) => r.d.included);
+    const ready = included.filter((r) => r.s.ready).length, burned = included.filter((r) => r.s.burned).length;
+    $("layoutMeta").textContent = `${layout.rows} × ${layout.cols} · ${layout.gapMm} mm spacing · ${(layout.family || "dvd").toUpperCase()} · ${ready} of ${included.length} images made · ${burned} burned`;
+    $("layoutBar").style.width = `${included.length ? (100 * ready) / included.length : 0}%`;
+    $("layoutTable").innerHTML = `<tr><th>Disc</th><th>Crop</th><th>Image</th><th>Status</th><th></th></tr>` + rows.map(({ d, s }) => `
+      <tr><td><b>${esc(d.id)}</b></td>
+        <td>${d.picture ? `<img alt="" src="${fileUrl("uploads/" + d.picture)}">` : ""}</td>
+        <td>${esc(d.iso || "—")}</td>
+        <td><span class="chip ${s.cls}">${esc(s.text)}</span></td>
+        <td>${s.ready ? `<button class="ghost" data-burn="isos/${esc(d.iso)}">Burn…</button>` : ""}</td></tr>`).join("");
+    const colors = { burned: ["#e3f3e8", "#1f6a35"], ready: ["#d7e3ff", "#1a3fa0"], busy: ["#ffe6c2", "#8a4b00"], todo: ["#55585e", "#e8e8e6"], off: ["#3a3c41", "#8a8d93"] };
+    $("layoutMap").style.gridTemplateColumns = `repeat(${layout.cols}, minmax(0, 1fr))`;
+    $("layoutMap").innerHTML = rows.map(({ d, s }) => `<div style="background:${colors[s.cls][0]};color:${colors[s.cls][1]}">${esc(d.id)}</div>`).join("");
+    const next = rows.find((r) => r.d.included && r.s.ready && !r.s.burned);
+    $("layoutBurnNext").disabled = !next;
+    $("layoutBurnNext").textContent = next ? `Burn next disc: ${next.d.id}` : "Burn next disc";
+    $("layoutBurnNext").dataset.iso = next ? `isos/${next.d.iso}` : "";
+  }
+
+  async function refresh(select) {
+    [list, burns] = await Promise.all([api("GET", "layouts"), api("GET", "burns")]);
+    const pick = $("layoutPick"), keep = select || pick.value;
+    pick.innerHTML = list.map((l) => option(l.name, l.name, l.name === keep)).join("");
+    render();
+  }
+
+  // 1:1 mounting template: disc outlines, centres, hubs, positions, alignment arrows,
+  // spacing, and a 100 mm bar to check the print scale.
+  function template() {
+    const layout = current();
+    if (!layout) return;
+    const m = 15, w = layout.cols * 120 + (layout.cols - 1) * layout.gapMm, h = layout.rows * 120 + (layout.rows - 1) * layout.gapMm;
+    const W = w + 2 * m, H = h + 2 * m + 20;
+    const cx = (d) => m + w / 2 + d.xMm, cy = (d) => m + h / 2 + d.yMm;
+    const parts = layout.discs.map((d) => `
+  <g>
+    <circle cx="${cx(d)}" cy="${cy(d)}" r="60" fill="none" stroke="#000" stroke-width="0.3"/>
+    <circle cx="${cx(d)}" cy="${cy(d)}" r="7.5" fill="none" stroke="#000" stroke-width="0.25"/>
+    <path d="M${cx(d) - 4} ${cy(d)} h8 M${cx(d)} ${cy(d) - 4} v8" stroke="#000" stroke-width="0.25"/>
+    <path d="M${cx(d)} ${cy(d) - 52} l-3 6 h6 z" fill="#000"/>
+    <text x="${cx(d)}" y="${cy(d) + 22}" font-size="8" text-anchor="middle" font-family="sans-serif">${d.id}${d.included ? "" : " (left out)"}</text>
+  </g>`).join("");
+    const svg = `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="${W}mm" height="${H}mm" viewBox="0 0 ${W} ${H}">
+  <title>${esc(layout.name)} mounting template, ${layout.rows} x ${layout.cols}, ${layout.gapMm} mm spacing, 1:1</title>
+  <rect x="0.5" y="0.5" width="${W - 1}" height="${H - 1}" fill="none" stroke="#999" stroke-width="0.2"/>${parts}
+  <g font-family="sans-serif" font-size="5">
+    <path d="M${m} ${H - 12} h100 M${m} ${H - 15} v6 M${m + 100} ${H - 15} v6" stroke="#000" stroke-width="0.3"/>
+    <text x="${m + 50}" y="${H - 14}" text-anchor="middle">100 mm: measure this to check the print is at 100%</text>
+    <text x="${W - m}" y="${H - 9}" text-anchor="end">${esc(layout.name)} · ${layout.rows}×${layout.cols} · gap ${layout.gapMm} mm · arrows point to 12 o'clock</text>
+  </g>
+</svg>`;
+    const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
+    const a = document.createElement("a");
+    a.href = url; a.download = `${layout.name}-mounting-template.svg`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  }
+
+  $("layoutPick").addEventListener("change", render);
+  $("layoutTemplate").addEventListener("click", template);
+  $("layoutBurnNext").addEventListener("click", async () => {
+    const iso = $("layoutBurnNext").dataset.iso;
+    if (!iso) return;
+    await refreshFiles();
+    $("burnIso").value = iso;
+    showTab("burn");
+    toast("Selected on the Burn tab. Insert a blank disc, check it, then Burn.");
+  });
+  $("layoutOpen").addEventListener("click", guard(async () => {
+    const layout = current();
+    if (layout) { await Editor.restore(layout); $("imageFile").scrollIntoView({ behavior: "smooth", block: "center" }); }
+  }));
+  $("layoutDelete").addEventListener("click", guard(async () => {
+    const layout = current();
+    if (!layout || !confirm(`Forget layout ${layout.name}? Its pictures and disc images stay in Files.`)) return;
+    await api("DELETE", `layouts/${encodeURIComponent(layout.name)}`);
+    await refresh();
+  }));
+
+  return { refresh, render };
 })();
 
 // ------------------------------------------------------------------ calibration editor
@@ -1438,6 +1827,7 @@ async function start() {
   buildGeometry($("calibGeometry"), radioValue("calibFamily"));
   updateFamilyHint();
   await Promise.all([refreshPresets(), refreshFiles(), refreshJobs()]);
+  await Layouts.refresh().catch(() => {});
   setInterval(() => refreshJobs().catch(() => {}), 2000);
   setInterval(() => refreshStatus().catch(() => {}), 15000);
 }
