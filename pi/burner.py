@@ -224,8 +224,12 @@ def check_fit(info: MediaInfo, image_path: str, family: str = "dvd") -> list[str
     return problems
 
 
-def default_backend(family: str) -> str:
-    return "cdrskin" if family == "cd" else "growisofs"
+def default_backend(family: str, audio: bool = False) -> str:
+    """growisofs for DVD. For CD audio prefer wodim (cdrecord behaviour, the path the
+    project verified on real discs); otherwise cdrskin."""
+    if family != "cd":
+        return "growisofs"
+    return "wodim" if audio and shutil.which("wodim") else "cdrskin"
 
 
 def burn_command(backend: str, device: str, image_path: str, speed: int, dry_run: bool = False,
@@ -238,7 +242,7 @@ def burn_command(backend: str, device: str, image_path: str, speed: int, dry_run
     if audio and family != "cd":
         raise ValueError(".raw audio images can only go to CD media.")
     if backend in ("", "auto", None):
-        backend = default_backend(family)
+        backend = default_backend(family, audio)
     if backend == "growisofs":
         if family == "cd":
             raise ValueError("growisofs writes DVDs only; choose cdrskin or wodim for CDs.")
@@ -255,6 +259,12 @@ def burn_command(backend: str, device: str, image_path: str, speed: int, dry_run
         # One track, disc-at-once, standard 150-sector pregap; never -swab for .raw audio.
         command = [backend, "-v", f"dev={device}", "-sao" if backend == "cdrskin" else "-dao",
                    f"speed={speed}", "-eject"]
+        if backend == "cdrskin" and audio:
+            # cdrskin 1.5.x predicts an audio session in 2048-byte blocks (bytes / 2048), so a
+            # full-length CD-DA track (2352-byte sectors) fails its "does not fit" test even
+            # when it fits. check_fit() has already compared the exact 2352-byte sector count
+            # with the ATIP capacity before any burn starts, so its -force escape is safe here.
+            command.append("-force")
         if dry_run:
             command.append("-dummy")
         command += ["-audio" if audio else "-data", image_path]

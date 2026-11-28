@@ -571,7 +571,7 @@ def make_burn_job(body: dict) -> Job:
     speed = integer(body.get("speed", 4), "speed", 1, 52)
     backend = body.get("backend") or "auto"
     if backend == "auto":
-        backend = CFG.backend if family == "dvd" else burner.default_backend("cd")
+        backend = CFG.backend if family == "dvd" else burner.default_backend("cd", image.suffix.lower() == ".raw")
     dry_run = bool(body.get("dryRun"))
     if JOBS.busy_burning():
         raise ApiError(409, "Another burn is already queued or running.")
