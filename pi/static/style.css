@@ -98,3 +98,15 @@ table.edges { margin: 8px 0; max-width: 560px; } table.edges th { font-weight: 5
 .chip.burned { background: #e3f3e8; color: #1f6a35; } .chip.ready { background: #eaf0ff; color: #2456d6; }
 .chip.busy { background: #fff3e0; color: #8a4b00; } .chip.todo { background: #f0f0ec; color: #55595f; } .chip.off { background: none; color: var(--muted); }
 #layoutTable img { width: 44px; height: 44px; border-radius: 50%; object-fit: cover; display: block; background: #ddd; }
+
+/* pitch shape panel */
+.geomHelp { grid-column: 1 / -1; margin: 4px 0 0; }
+.pitchPanel { margin-top: 10px; }
+.pitchPanel summary { cursor: pointer; font-weight: 600; }
+.pitchPanel ol { margin: 4px 0 10px 18px; padding: 0; }
+.pitchGrid { display: grid; grid-template-columns: 1fr; gap: 12px; }
+#pitchCanvas { justify-self: center; width: 100%; max-width: 360px; aspect-ratio: 1; background: var(--bg); border-radius: 50%; }
+#pitchSliders label { display: block; margin-bottom: 8px; }
+.sliderRow { display: flex; gap: 8px; align-items: center; }
+.sliderRow input[type=range] { flex: 1; }
+.sliderRow output { font-variant-numeric: tabular-nums; min-width: 12ch; text-align: right; }

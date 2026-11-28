@@ -87,14 +87,33 @@ Options: `--device /dev/sr0`, `--backend growisofs|cdrskin`, `--token …`, `--h
 Hybrid discs (files plus picture): copy a folder into `<work>/data/<name>` and choose
 *Files + picture*.
 
+### Track spacing and the twist preview
+
+The engine stores the spiral's track-spacing shape as three tiny coefficients,
+`pitch(x) = p0·(1 + c1·x + c2·x² + c3·x³)` with `x` = 0 at the inner radius and 1 at the outer one.
+The web forms show the same information as three readable numbers instead: how much wider (+) or narrower (−)
+the track spacing is ⅓ out, ⅔ out and at the outer edge, compared with the inner edge, in parts per million (ppm).
+Presets on disk still store `pitchLinear/Quadratic/Cubic`; the forms convert exactly.
+
+If these numbers are slightly off, rings of the picture turn against each other and straight lines come out bent.
+*Generate → 2 · Disc → Pitch shape and twist preview* has a slider for each number and draws the line test
+(`quick-line-test.svg`) as it would burn after the change, compared with the selected preset:
+
+1. Burn the line test with the preset and look at the spokes.
+2. Move the sliders until the preview bends the same way, and by about as much, as the disc.
+3. *Flip to correct* applies the opposite change. *Save as preset…*, then burn the line test again.
+
+The preview uses the engine's own spiral (`pitch-twist`, below), so it matches what the generator does.
+
 ## New CLI commands
 
-All three read a JSON request and write a JSON result.
+Each reads a JSON request and writes a JSON result.
 
 ```bash
 disc-image-studio calib-target  --input req.json --iso-output target.iso --output result.json
 disc-image-studio calib-rectify --input req.json --output result.json
 disc-image-studio calib-fit     --session target.calibration.json --input req.json --output result.json
+disc-image-studio pitch-twist   --input req.json --output result.json
 ```
 
 * `calib-target` request: `kind?` (`dvd` or `cd`), `innerRadiusMm, outerRadiusMm, totalSectors, usableSectors?, channelBitNm?` (DVD) or
@@ -108,6 +127,10 @@ disc-image-studio calib-fit     --session target.calibration.json --input req.js
 * `calib-fit` request: for boundary records `segments: [[[xMm,yMm]…]…]`; otherwise `points: [[xMm,yMm]…]` on the rectified disc, ordered from the inside out, plus `fitPitch?` and `autoRange?`.
   It returns candidates with parameters, residuals, the predicted outline and outlier indices.
   It uses the same automatic search widening (±0.02 → 0.1 → 0.5 → 2 → 5 mm) as the desktop app.
+* `pitch-twist` request: the disc geometry (`kind?, innerRadiusMm, outerRadiusMm, totalSectors, channelBitNm?` or
+  `velocityMmPerSecond?`, `pitchLinear?, pitchQuadratic?, pitchCubic?`). For each radius it returns how many degrees
+  the track angle changes per +1 ppm of c1, c2 and c3 (`degreesPerPpm.linear/quadratic/cubic`, over `radiiMm`),
+  plus `trackPitchNm` and `totalTurns`. The web preview combines these rows for any slider setting.
 
 ## CD-R
 

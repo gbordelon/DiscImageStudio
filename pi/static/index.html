@@ -157,6 +157,37 @@
         </div>
         <label>Preset <select id="genPreset"></select></label>
         <div id="genGeometry" class="geom"></div>
+        <details id="pitchPanel" class="pitchPanel">
+          <summary>Pitch shape and twist preview</summary>
+          <p class="muted">The drive writes the picture along one long spiral. If the track-spacing numbers are slightly off,
+            each ring of the picture is turned a little against its neighbours, so straight lines come out bent.
+            The preview shows the line test (spokes and rings) as it would burn after your change, compared with the preset.
+            Faint lines are straight; bold spokes show the predicted bend.</p>
+          <ol class="muted">
+            <li>Burn <code>quick-line-test.svg</code> with the preset and look at its spokes.</li>
+            <li>Move the sliders until the preview bends the same way, and by about as much, as your disc.</li>
+            <li>Press <b>Flip to correct</b>. That applies the opposite change, which should straighten the next burn.</li>
+            <li><b>Save as preset</b>, then burn the line test again to check.</li>
+          </ol>
+          <div class="pitchGrid">
+            <canvas id="pitchCanvas" width="360" height="360"></canvas>
+            <div>
+              <div id="pitchSliders"></div>
+              <div class="row">
+                <label>Slider range <select id="pitchRange">
+                  <option value="1">±1 ppm</option><option value="3" selected>±3 ppm</option><option value="10">±10 ppm</option>
+                </select></label>
+                <label class="check"><input type="checkbox" id="pitchExaggerate"> Exaggerate bend ×5</label>
+              </div>
+              <div class="row">
+                <button id="pitchFlip">Flip to correct</button>
+                <button id="pitchBack" class="ghost">Back to preset values</button>
+                <button id="pitchSave" class="primary">Save as preset…</button>
+              </div>
+              <p id="pitchInfo" class="muted"></p>
+            </div>
+          </div>
+        </details>
       </div>
       <div class="card">
         <h2>3 · Output</h2>

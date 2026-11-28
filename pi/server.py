@@ -670,6 +670,43 @@ def run_cli_json(args: list[str], result_path: Path, timeout: int = 600) -> dict
     return translate_result(result)
 
 
+def pitch_twist(body: dict) -> dict:
+    """Degrees each radius turns per ppm change of c1, c2, c3 (engine's own spiral; cached)."""
+    g = disc_geometry(body)
+    request = {"kind": g["family"], "innerRadiusMm": g["innerRadiusMm"], "outerRadiusMm": g["outerRadiusMm"],
+               "totalSectors": g["totalSectors"], "pitchLinear": g["pitchLinear"],
+               "pitchQuadratic": g["pitchQuadratic"], "pitchCubic": g["pitchCubic"]}
+    if g["family"] == "cd":
+        request["velocityMmPerSecond"] = g["velocityMmPerSecond"]
+    else:
+        request["channelBitNm"] = g["channelBitLengthNm"]
+    key = json.dumps(request, sort_keys=True)
+    with _TWIST_LOCK:
+        if key in _TWIST_CACHE:
+            return _TWIST_CACHE[key]
+    folder = CFG.work / "tmp"
+    folder.mkdir(exist_ok=True)
+    stem = folder / f"pitch-twist-{uuid.uuid4().hex}"
+    request_path, result_path = stem.with_suffix(".request.json"), stem.with_suffix(".json")
+    try:
+        request_path.write_text(json.dumps(request))
+        result = run_cli_json(["pitch-twist", "--input", str(request_path), "--output", str(result_path)],
+                              result_path, timeout=60)
+    finally:
+        for path in (request_path, result_path):
+            path.unlink(missing_ok=True)
+    result.pop("cliOutput", None)
+    with _TWIST_LOCK:
+        if len(_TWIST_CACHE) > 32:
+            _TWIST_CACHE.clear()
+        _TWIST_CACHE[key] = result
+    return result
+
+
+_TWIST_CACHE: dict[str, dict] = {}
+_TWIST_LOCK = threading.Lock()
+
+
 def points_list(value, what: str, limit: int = 20000) -> list[list[float]]:
     if not isinstance(value, list) or len(value) > limit:
         raise ApiError(400, f"{what} must be a list of [x, y] points.")
@@ -1056,6 +1093,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             presets = [p for p in user_presets() if p.get("id") != parts[1]]
             user_presets_path().write_text(json.dumps(presets, indent=2))
             return self._json({"ok": True})
+        if method == "POST" and head == "pitch-twist":
+            return self._json(pitch_twist(self._body_json()))
         if head == "layouts":
             if method == "GET" and len(parts) == 1:
                 return self._json(list_layouts())

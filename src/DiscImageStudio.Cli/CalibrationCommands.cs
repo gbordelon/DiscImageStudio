@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Numerics;
 using System.Text.Json;
 using DiscImageStudio.Cd;
+using DiscImageStudio.Core;
 using DiscImageStudio.Core.Calibration;
 using DiscImageStudio.Dvd;
 using DiscImageStudio.ImageIO;
@@ -17,6 +18,7 @@ namespace DiscImageStudio.Cli;
 ///   calib-rectify : photo outer-edge / centre-hole pixels to a disc-mm homography
 ///   calib-coarse  : six band edges on one ray to radii, refined by the angle marks
 ///   calib-fit     : rectified curve points or boundary segments (mm, Y down) to fitted parameters
+///   pitch-twist   : how far each radius turns when the pitch coefficients change (slider preview)
 /// DVD and CD are wired up here; Blu-ray stays in the desktop application.
 /// </summary>
 internal static class CalibrationCommands
@@ -31,6 +33,7 @@ internal static class CalibrationCommands
         ("calib-rectify", "Fit the photo homography from outer-edge and centre-hole pixel points"),
         ("calib-coarse", "Estimate radii from six wide-band edges and the angle marks"),
         ("calib-fit", "Fit radii and cubic pitch from a crosshair arm or boundary segments"),
+        ("pitch-twist", "Angle change per radius for small pitch-coefficient changes (degrees per ppm)"),
     ];
 
     internal static bool Handles(string command) =>
@@ -46,6 +49,7 @@ internal static class CalibrationCommands
             "calib-rectify" => Rectify(options),
             "calib-coarse" => Coarse(options),
             "calib-fit" => Fit(options),
+            "pitch-twist" => PitchTwist(options),
             _ => throw new ArgumentException($"Unknown calibration command '{arguments[0]}'."),
         };
     }
@@ -411,6 +415,89 @@ internal static class CalibrationCommands
 
     /// <summary>RGB in [0,1] at disc millimetres (Y down), sampled straight from the
     /// unrectified photo through the homography; zero outside the photo.</summary>
+    // --input request.json --output result.json
+    // { kind?: "dvd" | "cd", innerRadiusMm, outerRadiusMm, totalSectors, channelBitNm? | velocityMmPerSecond?,
+    //   pitchLinear?, pitchQuadratic?, pitchCubic?, steps? (default 69) }
+    // For each radius r of the current geometry, finds the arc length s where the track reaches r,
+    // then reports how much the track angle at s changes when one coefficient grows by 1 ppm
+    // (1e-6). The generator draws the picture by this angle, so the change is how far the
+    // picture content at r turns on the disc. Uses DvdTrackGeometry, the same spiral
+    // the DVD and CD generators use. Small changes are linear, so the browser combines the
+    // three rows for any slider setting.
+    private static int PitchTwist(Dictionary<string, string> options)
+    {
+        using JsonDocument request = ReadRequest(options);
+        JsonElement root = request.RootElement;
+        bool cd = root.TryGetProperty("kind", out JsonElement kindName) && kindName.ValueKind == JsonValueKind.String
+            && kindName.GetString()!.Equals("cd", StringComparison.OrdinalIgnoreCase);
+        double inner = root.GetProperty("innerRadiusMm").GetDouble();
+        double outer = root.GetProperty("outerRadiusMm").GetDouble();
+        long sectors = root.GetProperty("totalSectors").GetInt64();
+        double length = cd
+            ? sectors / 75.0 * OptionalDouble(root, "velocityMmPerSecond", CdDiscParameters.StandardLinearVelocityMmPerSecond)
+            : sectors * (double)CalibrationTarget.DvdChannelBitsPerSector
+                * OptionalDouble(root, "channelBitNm", DvdStreamingOptions.StandardChannelBitLengthNm) * 1e-6;
+        double[] c =
+        [
+            OptionalDouble(root, "pitchLinear", 0),
+            OptionalDouble(root, "pitchQuadratic", 0),
+            OptionalDouble(root, "pitchCubic", 0),
+        ];
+        int steps = (int)Math.Clamp(OptionalDouble(root, "steps", 69), 8, 400);
+        const double Step = 10e-6; // 10 ppm: large enough to rise above interpolation noise, still linear.
+
+        DvdTrackGeometry baseline = DvdTrackGeometry.Create(inner, outer, length, c[0], c[1], c[2]);
+        double[] radii = new double[steps + 1];
+        double[] arcs = new double[steps + 1];
+        double[] angles = new double[steps + 1];
+        for (int i = 0; i <= steps; i++)
+        {
+            double radius = inner + (outer - inner) * i / steps;
+            radii[i] = radius;
+            arcs[i] = ArcLengthAtRadius(baseline, radius);
+            angles[i] = baseline.AngleAtArcLength(arcs[i]);
+        }
+
+        double[][] rows = new double[3][];
+        for (int k = 0; k < 3; k++)
+        {
+            double[] trial = (double[])c.Clone();
+            trial[k] += Step;
+            DvdTrackGeometry changed = DvdTrackGeometry.Create(inner, outer, length, trial[0], trial[1], trial[2]);
+            rows[k] = new double[steps + 1];
+            for (int i = 0; i <= steps; i++)
+                rows[k][i] = (changed.AngleAtArcLength(arcs[i]) - angles[i]) * 180 / Math.PI / (Step * 1e6);
+        }
+
+        WriteResult(options, writer =>
+        {
+            writer.WriteString("kind", cd ? "cd" : "dvd");
+            writer.WriteNumber("trackLengthMm", length);
+            writer.WriteNumber("trackPitchNm", baseline.TrackPitchMm * 1e6);
+            writer.WriteNumber("totalTurns", baseline.TotalAngleRadians / (2 * Math.PI));
+            WriteNumbers(writer, "radiiMm", radii);
+            writer.WriteStartObject("degreesPerPpm");
+            WriteNumbers(writer, "linear", rows[0]);
+            WriteNumbers(writer, "quadratic", rows[1]);
+            WriteNumbers(writer, "cubic", rows[2]);
+            writer.WriteEndObject();
+        });
+        return 0;
+    }
+
+    private static double ArcLengthAtRadius(DvdTrackGeometry geometry, double radius)
+    {
+        if (radius <= geometry.InnerRadiusMm) return 0;
+        if (radius >= geometry.OuterRadiusMm) return geometry.TrackLengthMm;
+        double low = 0, high = geometry.TrackLengthMm;
+        for (int iteration = 0; iteration < 90 && high - low > 1e-9; iteration++)
+        {
+            double middle = low + (high - low) / 2;
+            if (geometry.RadiusAtArcLength(middle) < radius) low = middle; else high = middle;
+        }
+        return low + (high - low) / 2;
+    }
+
     private static Func<double, double, Vector3> CreatePhotoSampler(BgraRaster photo, CalibrationPhotoTransform transform)
     {
         int width = photo.Width, height = photo.Height;

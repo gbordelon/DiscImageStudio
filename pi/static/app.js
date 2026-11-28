@@ -50,6 +50,42 @@ function guard(fn) {
 function whenJobDone(job, callback) { S.waiters.set(job.id, callback); }
 
 // ------------------------------------------------------------------ geometry forms
+// The engine stores the track-spacing shape as three tiny polynomial coefficients:
+//   pitch(x) = p0 · (1 + c1·x + c2·x² + c3·x³),  x = 0 at the inner radius, 1 at the outer.
+// The form shows the same shape as three readable numbers instead: how much wider (+) or
+// narrower (−) the track spacing is, in parts per million, ⅓ of the way out, ⅔ of the way
+// out and at the outer edge, compared with the inner edge. Both forms hold the same
+// information; Pitch.toCoefficients / fromCoefficients convert exactly.
+const PITCH_POINTS = [1 / 3, 2 / 3, 1];
+const PITCH_FIELDS = [
+  ["pitchPpm1", "Track spacing ⅓ out (ppm)", "any",
+    "How much wider (+) or narrower (−) the track spacing is one third of the way out, compared with the inner edge, in parts per million."],
+  ["pitchPpm2", "Track spacing ⅔ out (ppm)", "any",
+    "How much wider (+) or narrower (−) the track spacing is two thirds of the way out, compared with the inner edge, in parts per million."],
+  ["pitchPpm3", "Track spacing at outer edge (ppm)", "any",
+    "How much wider (+) or narrower (−) the track spacing is at the outer edge, compared with the inner edge, in parts per million."],
+];
+
+const Pitch = (() => {
+  const M = PITCH_POINTS.map((x) => [x, x * x, x * x * x]);
+  // 3×3 inverse by Gauss-Jordan; M is fixed and well conditioned.
+  const inverse = (() => {
+    const a = M.map((row, i) => [...row, ...[0, 1, 2].map((j) => (i === j ? 1 : 0))]);
+    for (let c = 0; c < 3; c++) {
+      let p = c; for (let r = c + 1; r < 3; r++) if (Math.abs(a[r][c]) > Math.abs(a[p][c])) p = r;
+      [a[c], a[p]] = [a[p], a[c]];
+      const d = a[c][c]; for (let k = 0; k < 6; k++) a[c][k] /= d;
+      for (let r = 0; r < 3; r++) if (r !== c) { const f = a[r][c]; for (let k = 0; k < 6; k++) a[r][k] -= f * a[c][k]; }
+    }
+    return a.map((row) => row.slice(3));
+  })();
+  // c = [c1, c2, c3] (plain fractions) <-> ppm at the three points.
+  const fromCoefficients = (c) => M.map((row) => 1e6 * (row[0] * c[0] + row[1] * c[1] + row[2] * c[2]));
+  const toCoefficients = (ppm) => inverse.map((row) => 1e-6 * (row[0] * ppm[0] + row[1] * ppm[1] + row[2] * ppm[2]));
+  const round = (v) => Number(v.toFixed(6));
+  return { fromCoefficients, toCoefficients, round };
+})();
+
 const GEOM_FIELDS = {
   dvd: [
     ["totalSectors", "Total sectors", 1],
@@ -57,9 +93,7 @@ const GEOM_FIELDS = {
     ["innerRadiusMm", "Inner radius mm", "any"],
     ["outerRadiusMm", "Outer radius mm", "any"],
     ["channelBitLengthNm", "Channel bit nm", "any"],
-    ["pitchLinear", "Pitch c1", "any"],
-    ["pitchQuadratic", "Pitch c2", "any"],
-    ["pitchCubic", "Pitch c3", "any"],
+    ...PITCH_FIELDS,
   ],
   cd: [
     ["totalSectors", "Total sectors", 1],
@@ -67,32 +101,35 @@ const GEOM_FIELDS = {
     ["innerRadiusMm", "Inner radius mm", "any"],
     ["outerRadiusMm", "Outer radius mm", "any"],
     ["velocityMmPerSecond", "Scan velocity mm/s", "any"],
-    ["pitchLinear", "Pitch c1", "any"],
-    ["pitchQuadratic", "Pitch c2", "any"],
-    ["pitchCubic", "Pitch c3", "any"],
+    ...PITCH_FIELDS,
   ],
 };
 
 function buildGeometry(container, family = "dvd") {
   container.dataset.family = family;
-  container.innerHTML = GEOM_FIELDS[family].map(([key, label, step]) =>
-    `<label>${label}<input type="number" step="${step}" data-key="${key}"></label>`).join("");
+  container.innerHTML = GEOM_FIELDS[family].map(([key, label, step, help]) =>
+    `<label${help ? ` title="${esc(help)}"` : ""}>${label}<input type="number" step="${step}" data-key="${key}"></label>`).join("")
+    + `<p class="muted geomHelp">Track spacing: how much wider (+) or narrower (−) the spiral's track spacing is at each point than at the
+      inner edge, in parts per million. Open <b>Pitch shape and twist preview</b> to see what a change does to a burn.</p>`;
 }
 
 const radioValue = (name) => document.querySelector(`input[name=${name}]:checked`).value;
 
 function setGeometry(container, preset) {
+  const ppm = Pitch.fromCoefficients([preset?.pitchLinear ?? 0, preset?.pitchQuadratic ?? 0, preset?.pitchCubic ?? 0]);
+  container.dataset.baseline = JSON.stringify(ppm);
+  container.dataset.baselineName = preset?.displayName || preset?.id || "";
   for (const input of container.querySelectorAll("input")) {
     const key = input.dataset.key;
     let value = preset?.[key];
-    if (value === undefined && key === "pitchLinear") value = 0;
-    if (value === undefined && key === "pitchQuadratic") value = 0;
-    if (value === undefined && key === "pitchCubic") value = 0;
     if (value === undefined && key === "usableSectors") value = preset?.totalSectors;
     if (value === undefined && key === "channelBitLengthNm") value = 133.3;
     if (value === undefined && key === "velocityMmPerSecond") value = 1200;
+    const pitchIndex = ["pitchPpm1", "pitchPpm2", "pitchPpm3"].indexOf(key);
+    if (pitchIndex >= 0) value = Pitch.round(ppm[pitchIndex]);
     input.value = value ?? "";
   }
+  if (container.id === "genGeometry" && typeof PitchPanel !== "undefined") PitchPanel.reset();
 }
 
 function readGeometry(container) {
@@ -101,6 +138,9 @@ function readGeometry(container) {
     if (input.value === "") throw new Error(`Fill in ${input.parentElement.textContent.trim()}.`);
     g[input.dataset.key] = Number(input.value);
   }
+  const [c1, c2, c3] = Pitch.toCoefficients([g.pitchPpm1, g.pitchPpm2, g.pitchPpm3]);
+  Object.assign(g, { pitchLinear: c1, pitchQuadratic: c2, pitchCubic: c3 });
+  delete g.pitchPpm1; delete g.pitchPpm2; delete g.pitchPpm3;
   return g;
 }
 
@@ -972,6 +1012,184 @@ const Layouts = (() => {
   return { refresh, render };
 })();
 
+// ------------------------------------------------------------------ pitch shape sliders and twist preview
+// Shows what a change of the track-spacing numbers does to a burn: the line test (spokes and rings)
+// drawn with each ring turned by the angle the engine predicts. Rings stay where they are; spokes
+// bend. The engine (pitch-twist) returns degrees per ppm for c1, c2, c3 at each radius, so slider
+// moves are combined here without another server call.
+const PitchPanel = (() => {
+  const KEYS = ["pitchPpm1", "pitchPpm2", "pitchPpm3"];
+  let sensitivity = null, sensitivityKey = "", pending = null;
+  const form = () => $("genGeometry");
+  const inputs = () => KEYS.map((key) => form().querySelector(`input[data-key=${key}]`));
+  const baseline = () => { try { return JSON.parse(form().dataset.baseline || "[0,0,0]"); } catch { return [0, 0, 0]; } };
+  const current = () => inputs().map((input) => Number(input?.value) || 0);
+
+  function build() {
+    $("pitchSliders").innerHTML = PITCH_FIELDS.map(([key, label, , help], i) => `
+      <label title="${esc(help)}">${esc(label)}
+        <span class="sliderRow"><input type="range" data-slider="${i}" step="0.005">
+        <output data-out="${i}"></output></span></label>`).join("");
+    for (const slider of document.querySelectorAll("#pitchSliders input[type=range]")) {
+      slider.addEventListener("input", () => {
+        const input = inputs()[Number(slider.dataset.slider)];
+        if (!input) return;
+        input.value = Pitch.round(Number(slider.value));
+        form().dataset.touched = "1";
+        update();
+      });
+    }
+  }
+
+  function syncSliders() {
+    const base = baseline(), now = current(), span = Number($("pitchRange").value);
+    document.querySelectorAll("#pitchSliders input[type=range]").forEach((slider, i) => {
+      slider.min = String(base[i] - span); slider.max = String(base[i] + span);
+      slider.value = String(now[i]);
+      const delta = now[i] - base[i];
+      $("pitchSliders").querySelector(`[data-out="${i}"]`).textContent =
+        `${now[i].toFixed(3)} (${Math.abs(delta) < 0.0005 ? "±0.000" : (delta > 0 ? "+" : "−") + Math.abs(delta).toFixed(3)})`;
+    });
+  }
+
+  // Engine sensitivity for the baseline geometry (cached per geometry).
+  async function ensureSensitivity() {
+    let g;
+    try { g = readGeometry(form()); } catch { return null; }
+    const [c1, c2, c3] = Pitch.toCoefficients(baseline());
+    const body = { ...g, pitchLinear: c1, pitchQuadratic: c2, pitchCubic: c3 };
+    delete body.usableSectors;
+    const key = JSON.stringify(body);
+    if (key === sensitivityKey && sensitivity) return sensitivity;
+    if (pending?.key === key) return pending.promise;
+    const promise = api("POST", "pitch-twist", body).then((result) => {
+      sensitivity = result; sensitivityKey = key; pending = null; return result;
+    }, (error) => { pending = null; throw error; });
+    pending = { key, promise };
+    return promise;
+  }
+
+  // Degrees each radius turns on the picture (+ = clockwise as you look at the picture), relative to the middle.
+  function twist(result) {
+    const base = Pitch.toCoefficients(baseline()), now = Pitch.toCoefficients(current());
+    const d = now.map((v, i) => (v - base[i]) * 1e6);   // ppm of c1, c2, c3
+    const rows = result.degreesPerPpm;
+    // The generator turns a track angle into picture angle with a clockwise spiral: content the
+    // model places later along the track lands earlier on the real disc, so the picture turns the
+    // opposite way to the model angle.
+    const raw = result.radiiMm.map((_, i) => -(d[0] * rows.linear[i] + d[1] * rows.quadratic[i] + d[2] * rows.cubic[i]));
+    const mid = Math.floor(raw.length / 2);
+    return result.radiiMm.map((r, i) => ({ r, deg: raw[i] - raw[mid] }));
+  }
+
+  // Picture turn at the outer edge (against the inner edge) for +1 ppm on the outer-edge field alone.
+  function unitTurn(result) {
+    const d = Pitch.toCoefficients([0, 0, 1]).map((v) => v * 1e6), rows = result.degreesPerPpm, n = result.radiiMm.length - 1;
+    const at = (i) => -(d[0] * rows.linear[i] + d[1] * rows.quadratic[i] + d[2] * rows.cubic[i]);
+    return at(n) - at(0);
+  }
+
+  function draw(profile, result) {
+    const canvas = $("pitchCanvas"), ctx = canvas.getContext("2d");
+    const size = canvas.width, c = size / 2, scale = (size / 2 - 6) / 60;
+    const exaggerate = $("pitchExaggerate").checked ? 5 : 1;
+    ctx.clearRect(0, 0, size, size);
+    const style = getComputedStyle(document.body);
+    const fg = style.getPropertyValue("--ink").trim() || "#222", muted = style.getPropertyValue("--muted").trim() || "#888";
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = muted; ctx.globalAlpha = 0.6;
+    for (const r of [60, 7.5]) { ctx.beginPath(); ctx.arc(c, c, r * scale, 0, 2 * Math.PI); ctx.stroke(); }
+    if (!profile) { ctx.globalAlpha = 1; return; }
+    const r0 = profile[0].r, r1 = profile[profile.length - 1].r;
+    ctx.globalAlpha = 0.35;
+    for (const r of [r0, 26, 29, 32, 40, 50, r1]) { ctx.beginPath(); ctx.arc(c, c, r * scale, 0, 2 * Math.PI); ctx.stroke(); }
+    for (let k = 0; k < 24; k++) {           // straight reference spokes
+      const a = (k / 24) * 2 * Math.PI;
+      ctx.beginPath(); ctx.moveTo(c + r0 * scale * Math.cos(a), c + r0 * scale * Math.sin(a));
+      ctx.lineTo(c + r1 * scale * Math.cos(a), c + r1 * scale * Math.sin(a)); ctx.stroke();
+    }
+    ctx.globalAlpha = 1; ctx.strokeStyle = fg; ctx.lineWidth = 2;
+    for (let k = 0; k < 24; k++) {           // spokes as they would burn
+      const a = (k / 24) * 2 * Math.PI;
+      ctx.beginPath();
+      profile.forEach(({ r, deg }, i) => {
+        const t = a + (deg * exaggerate * Math.PI) / 180;
+        const x = c + r * scale * Math.cos(t), y = c + r * scale * Math.sin(t);
+        i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+      });
+      ctx.stroke();
+    }
+    ctx.lineWidth = 1;
+  }
+
+  async function update() {
+    syncSliders();
+    if (!$("pitchPanel").open) return;
+    let result;
+    try { result = await ensureSensitivity(); } catch (error) {
+      $("pitchInfo").innerHTML = `<span class="bad">${esc(error.message)}</span>`; draw(null); return;
+    }
+    if (!result) { $("pitchInfo").textContent = "Fill in the disc geometry first."; draw(null); return; }
+    const profile = twist(result);
+    draw(profile, result);
+    const inner = profile[0].deg, outer = profile[profile.length - 1].deg;
+    const fmtDeg = (v) => (Math.abs(v) < 0.005 ? "0.00°" : `${v > 0 ? "+" : "−"}${Math.abs(v).toFixed(2)}°`);
+    const name = form().dataset.baselineName;
+    const changed = current().some((v, i) => Math.abs(v - baseline()[i]) > 5e-6);
+    $("pitchInfo").innerHTML = changed
+      ? `Compared with ${name ? esc(name) : "the preset"}, the picture turns <b>${fmtDeg(inner)}</b> at the inner edge and <b>${fmtDeg(outer)}</b> at the outer edge, measured against the middle (+ = clockwise as you look at the picture).`
+      : `These are the preset's own values${name ? ` (${esc(name)})` : ""}. Move a slider to see what a change does.`;
+    $("pitchInfo").innerHTML += ` <span class="muted">Engine: track pitch ${result.trackPitchNm.toFixed(2)} nm at the inner edge, ${Math.round(result.totalTurns).toLocaleString()} turns.
+      Each +1 ppm on “at outer edge” alone turns the outer edge ${unitTurn(result).toFixed(3)}° against the inner edge.</span>`;
+  }
+
+  // Match-then-flip: set the sliders until the preview bends like the burned disc, then flip to get the correction.
+  function flip() {
+    const base = baseline(), now = current();
+    inputs().forEach((input, i) => { if (input) input.value = Pitch.round(2 * base[i] - now[i]); });
+    form().dataset.touched = "1";
+    update();
+  }
+
+  function reset() { if ($("pitchSliders").childElementCount) update(); }
+
+  function backToPreset() {
+    const base = baseline();
+    inputs().forEach((input, i) => { if (input) input.value = Pitch.round(base[i]); });
+    update();
+  }
+
+  async function saveAsPreset() {
+    const g = readGeometry(form());
+    const source = presetById($("genPreset").value);
+    const name = prompt("Name for the new preset", `${source?.displayName || source?.id || "preset"} (adjusted)`);
+    if (!name) return;
+    const preset = await api("POST", "presets", {
+      ...g, id: safeName(name), displayName: name, mediaId: source?.mediaId || "",
+      burnSpeed: source?.burnSpeed || 4,
+      description: `Track spacing adjusted with the pitch sliders from ${source?.displayName || source?.id || "a preset"}.`,
+    });
+    await refreshPresets();
+    fillPresetSelect($("genPreset"), preset.family, preset.id);
+    $("genPreset").value = preset.id;
+    setGeometry(form(), preset);
+    delete form().dataset.touched;
+    toast(`Saved preset ${preset.displayName}. It is selected and is now the comparison baseline.`);
+  }
+
+  function wire() {
+    build();
+    $("pitchPanel").addEventListener("toggle", guard(update));
+    $("pitchRange").addEventListener("change", update);
+    $("pitchExaggerate").addEventListener("change", update);
+    $("pitchFlip").addEventListener("click", flip);
+    $("pitchBack").addEventListener("click", backToPreset);
+    $("pitchSave").addEventListener("click", guard(saveAsPreset));
+    form().addEventListener("input", (event) => { if (event.target.matches("input")) update(); });
+  }
+  return { wire, reset, update };
+})();
+
 // ------------------------------------------------------------------ calibration editor
 const STAGE_LABEL = { coarse: "Coarse", boundary: "Boundary", fine: "Fine" };
 
@@ -1561,7 +1779,7 @@ const Calib = (() => {
         <b>#${i + 1}${c.best ? " (best)" : c.comparisonOnly ? " (comparison only)" : ""}</b>
         <span class="${c.residualAccepted ? "good" : "bad"}">mean ${c.rmsErrorMm.toFixed(3)} mm · max ${c.maxErrorMm.toFixed(3)} mm</span>
         <span>${p.innerRadiusMm.toFixed(6)}–${p.outerRadiusMm.toFixed(6)} mm</span>
-        <span class="muted">c1 ${p.pitchLinear.toExponential(2)} · c2 ${p.pitchQuadratic.toExponential(2)} · c3 ${p.pitchCubic.toExponential(2)}</span>
+        <span class="muted">track spacing ${Pitch.fromCoefficients([p.pitchLinear, p.pitchQuadratic, p.pitchCubic]).map((v) => (v >= 0 ? "+" : "") + v.toFixed(2)).join(" / ")} ppm (⅓ · ⅔ · outer)</span>
         ${c.outlierIndices.length ? `<span class="warn">${c.outlierIndices.length} off-curve points</span>` : ""}</div>`;
     }).join("");
     const candidate = result.candidates?.[selected];
@@ -1746,6 +1964,7 @@ async function createCalibration() {
 
 // ------------------------------------------------------------------ wiring
 function wire() {
+  PitchPanel.wire();
   for (const button of document.querySelectorAll("#tabs button")) button.addEventListener("click", () => showTab(button.dataset.tab));
   $("checkMedia").addEventListener("click", guard(checkMedia));
   $("ejectBtn").addEventListener("click", guard(() => api("POST", "eject", { device: $("deviceSelect").value })));
