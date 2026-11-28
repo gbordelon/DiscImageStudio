@@ -414,6 +414,8 @@ const Calib = (() => {
   let pts = emptyPoints();
   let currentSegment = 0;
   let fit = null, coarse = null, selected = 0;
+  let guides = null;           // expected radii (mm) of the six coarse band edges, start geometry
+  let offEdges = new Set();    // coarse clicks flagged by the last estimate
   let view = { scale: 1, ox: 0, oy: 0 };
   let drag = null;
   const canvas = $("calibCanvas");
@@ -533,11 +535,30 @@ const Calib = (() => {
     if (!matrix) return;
 
     if (stage === "coarse") {
-      if (pts.bands.length) {
-        const far = pts.bands[pts.bands.length - 1];
-        polyline([[0, 0], [far[0] * 61 / radius(far), far[1] * 61 / radius(far)]].map(mmToView), "rgba(0,200,240,.45)", 1, [3, 3]);
+      // Ray of the current clicks (or a default direction) for labels and the next-edge marker.
+      const ray = pts.bands.length ? Math.atan2(pts.bands[0][1], pts.bands[0][0]) : -Math.PI / 4;
+      const onRay = (r) => [r * Math.cos(ray), r * Math.sin(ray)];
+      if (guides) {
+        guides.forEach((r, i) => {
+          polyline(circleMm(r), "rgba(255,110,210,.75)", 1.2, [5, 5]);
+          // Number each guide a little way round from the click line so labels do not overlap.
+          const a = ray - 0.22;
+          label(mmToView([r * Math.cos(a), r * Math.sin(a)]), `${i + 1}`, "#ff6ed2");
+        });
+        const next = pts.bands.length;
+        if (next < 6) {
+          const [x, y] = toScreen(mmToView(onRay(guides[next])));
+          ctx.beginPath(); ctx.arc(x, y, 9, 0, Math.PI * 2);
+          ctx.strokeStyle = "#ff6ed2"; ctx.lineWidth = 2; ctx.setLineDash([]); ctx.stroke();
+        }
       }
-      pts.bands.forEach((p, i) => { dot(mmToView(p), "#00c8f0", 4.5); label(mmToView(p), BAND_LABELS[i], "#00c8f0"); });
+      if (pts.bands.length) {
+        polyline([[0, 0], onRay(61)].map(mmToView), "rgba(0,200,240,.45)", 1, [3, 3]);
+      }
+      pts.bands.forEach((p, i) => {
+        const color = offEdges.has(i) ? "#ff3b30" : "#00c8f0";
+        dot(mmToView(p), color, 4.5); label(mmToView(p), BAND_LABELS[i], color);
+      });
       return;
     }
     const candidate = fit?.candidates?.[selected];
@@ -609,7 +630,7 @@ const Calib = (() => {
     if (m === "bands") {
       const n = pts.bands.length;
       return n < 6
-        ? `Coarse: pick ONE direction from the centre where all three wide bands are clear, and click each band's inner and outer edge in turn, working outwards. Next: band ${BAND_LABELS[n].replace(" ", ", ")} edge. Click where the whole band meets the blank gap, not the fine stripes inside it.`
+        ? `Coarse: the target has three dark bands (with fine stripes inside). Pick ONE direction from the centre where all three are clear, and click each band's inner and outer edge in turn, working outwards. ${guides ? "The dashed pink circles show where the six edges should be with this disc's starting values; the real edges are usually within about a millimetre of them. The pink ring marks the next one. " : ""}Next: band ${BAND_LABELS[n].replace(" ", ", ")} edge — where the whole band meets the light gap, not a stripe inside it.`
         : "All six edges marked. Press “Estimate radii and read angle marks”. Drag a point to adjust it.";
     }
     if (m === "boundary") return `Boundary: trace the edge between the light and dark regions, wherever it is clear — wiggles and turns included. Click points along it in order. Where it disappears (glare), press “New segment” and continue at another clear stretch. Need one continuous segment of 6+ points spanning 55 % of the band width, or 4+ segments of 3+ points. Current: segment ${currentSegment + 1}.`;
@@ -708,7 +729,13 @@ const Calib = (() => {
         toast("Keep all six edges on one line from the centre (within 3°). Follow the guide line.", true);
         return;
       }
+      if (guides) {
+        const miss = radius(mm) - guides[pts.bands.length];
+        if (Math.abs(miss) > 1.5)
+          toast(`Edge ${BAND_LABELS[pts.bands.length]} is ${Math.abs(miss).toFixed(1)} mm ${miss > 0 ? "outside" : "inside"} its guide circle — check it is that band's edge, not a stripe or another band.`, true);
+      }
       pts.bands.push(mm);
+      offEdges = new Set();
     } else if (m === "boundary") {
       pts.segments[currentSegment].push(mm);
     } else {
@@ -801,6 +828,7 @@ const Calib = (() => {
     pts = emptyPoints();
     currentSegment = 0;
     fit = coarse = null; selected = 0;
+    guides = null; offEdges = new Set();
     matrix = inverse = null;
     $("showRect").checked = false; $("showRect").disabled = true;
     for (const id of ["candidates", "coarseResult"]) $(id).innerHTML = "";
@@ -824,6 +852,7 @@ const Calib = (() => {
     }
     if (entry.fit && stage !== "coarse") showFit(entry.fit);
     if (entry.coarse && stage === "coarse") showCoarse(entry.coarse);
+    if (stage === "coarse") loadGuides(entry);
     view.fitted = false;
     resize();
     counts();
@@ -872,6 +901,17 @@ const Calib = (() => {
     coarse = result;
     const band = result.bandEstimate;
     const marks = result.angleMarks || {};
+    if (result.expectedEdgesMm) guides = result.expectedEdgesMm;
+    offEdges = new Set((result.edges || []).map((e, i) => Math.abs(e.deviationFromEndsMm ?? 0) > 0.4 ? i : -1).filter((i) => i >= 0));
+    const edgeRows = (result.edges || []).map((e, i) => {
+      const dev = e.deviationFromEndsMm;
+      const bad = dev != null && Math.abs(dev) > 0.4;
+      return `<tr><td>${BAND_LABELS[i]}</td><td class="num">${e.radiusMm.toFixed(2)}</td><td class="num">${e.expectedMm.toFixed(2)}</td>
+        <td class="num ${bad ? "bad" : ""}">${dev == null ? "end point" : (dev > 0 ? "+" : "") + dev.toFixed(2)}</td></tr>`;
+    }).join("");
+    const edgeTable = edgeRows ? `<table class="edges"><tr><th>Edge</th><th>Clicked mm</th><th>Guide mm</th>
+      <th>vs. edges 1 &amp; 6 (limit ±0.40)</th></tr>${edgeRows}</table>
+      ${offEdges.size ? `<div class="warn">Red edges disagree with edges 1 and 6. Either that click, or edge 1 or 6 itself, is on the wrong boundary. Drag it onto the band edge and estimate again.</div>` : ""}` : "";
     const markText = marks.corrected
       ? `<span class="good">Angle marks read</span> (${marks.stationCount} stations, ${Number(marks.coverageDegrees).toFixed(0)}° coverage): <b>${radii(marks.corrected)}</b>`
       : `<span class="warn">Angle marks not used</span>: ${esc(marks.reason || ({ InsufficientEvidence: "the stripes were too weak to read — try the same disc with different lighting", ConflictingStations: "the readings disagreed — try different lighting or re-mark the edges" }[marks.status] || marks.status))}`;
@@ -879,10 +919,23 @@ const Calib = (() => {
       ${band ? `<div>Band-edge estimate: ${radii(band.parameters)} · <span class="${result.bandEstimateAccepted ? "good" : "bad"}">mean ${band.rmsErrorMm.toFixed(3)} · max ${band.maxErrorMm.toFixed(3)} mm</span></div>` : ""}
       <div>${markText}</div>
       ${(result.warnings || []).map((w) => `<div class="warn">${esc(w)}</div>`).join("")}
+      ${edgeTable}
       ${result.next ? `<div>Next target: <b>${radii(result.next)}</b> (${result.nextSource === "angleMarks" ? "angle-corrected" : "band edges only — less precise"})</div>` : '<div class="bad">No usable estimate. Check that each click sits on a band edge, then try again.</div>'}
     </div>`;
     offerNext(result.next, result.next ? "Burn a new disc with these radii. Boundary is the usual next step; repeat Coarse if the angle marks could not be read." : "");
     renderSteps();
+    draw();
+  }
+
+  async function loadGuides(entry) {
+    guides = entry.expected?.expectedEdgesMm || entry.coarse?.expectedEdgesMm || null;
+    if (guides || !entry.hasTarget) { draw(); return; }
+    try {
+      const result = await api("POST", `calib/${entry.name}/expected`);
+      if (session?.name === entry.name) { guides = result.expectedEdgesMm || null; draw(); counts(); }
+    } catch (error) {
+      console.warn("guide radii unavailable:", error.message);
+    }
   }
 
   async function runCoarse() {

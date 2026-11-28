@@ -76,3 +76,4 @@ td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: now
 #login { max-width: 440px; margin: 60px auto; }
 code { font-size: 12px; }
 .hint { font-size: 13px; background: var(--bg); border-left: 3px solid var(--accent); padding: 6px 10px; border-radius: 4px; }
+table.edges { margin: 8px 0; max-width: 560px; } table.edges th { font-weight: 500; color: var(--muted); font-size: 12px; }

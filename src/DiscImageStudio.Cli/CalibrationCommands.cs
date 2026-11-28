@@ -287,7 +287,7 @@ internal static class CalibrationCommands
 
     // --session target.calibration.json --input request.json --output result.json
     // { photo: "photo.jpg", discToSourceMatrix9: [9 numbers], edges: [[xMm,yMm] x 6],
-    //   physicalRadiusMm?: 60 }
+    //   physicalRadiusMm?: 60 }   or   { expectedOnly: true } for the guide radii alone.
     // edges are the six wide-band boundaries clicked along one radius from the centre
     // outwards (band 1 inner, band 1 outer, band 2 inner, ...), in rectified millimetres.
     private static int Coarse(Dictionary<string, string> options)
@@ -299,13 +299,20 @@ internal static class CalibrationCommands
 
         using JsonDocument request = ReadRequest(options);
         JsonElement root = request.RootElement;
-        CalibrationPoint[] edges = ReadPoints(root.GetProperty("edges"));
         IReadOnlyList<int> order = CalibrationRingFitter.WideBandEdgeOrder;
+        double[] expected = ExpectedWideEdges(target, order);
+        if (OptionalBool(root, "expectedOnly", false))
+        {
+            WriteResult(options, writer => WriteNumbers(writer, "expectedEdgesMm", expected));
+            return 0;
+        }
+        CalibrationPoint[] edges = ReadPoints(root.GetProperty("edges"));
         if (edges.Length != order.Count)
             throw new ArgumentException($"Mark exactly {order.Count} band edges (inner and outer edge of each band).");
         double physicalRadius = OptionalDouble(root, "physicalRadiusMm", 60);
 
         var observations = new CalibrationRingObservation[edges.Length];
+        double[] measured = new double[edges.Length];
         double previous = 0;
         for (int index = 0; index < edges.Length; index++)
         {
@@ -315,8 +322,10 @@ internal static class CalibrationCommands
             if (radius <= previous)
                 throw new ArgumentException($"Edge {index + 1} must be further out than edge {index}; mark them from the centre outwards.");
             previous = radius;
+            measured[index] = radius;
             observations[index] = new CalibrationRingObservation(order[index], radius, [edges[index]]);
         }
+        double?[] fromEnds = PredictInteriorEdges(expected, measured);
 
         CalibrationFitResult radial = CalibrationRingFitter.Fit(target, observations);
         CalibrationFitCandidate? estimate = radial.Candidates.FirstOrDefault();
@@ -349,6 +358,23 @@ internal static class CalibrationCommands
             writer.WriteBoolean("bandEstimateAccepted", radialAccepted);
             writer.WriteBoolean("edgesOnOneRay", oneRay);
             WriteStrings(writer, "warnings", radial.Warnings);
+            WriteNumbers(writer, "expectedEdgesMm", expected);
+            // Per click: measured radius, the start geometry's radius, and (for edges 2-5)
+            // the radius implied by edges 1 and 6 alone, which is what the 0.40 mm test checks.
+            writer.WriteStartArray("edges");
+            for (int index = 0; index < measured.Length; index++)
+            {
+                writer.WriteStartObject();
+                writer.WriteNumber("radiusMm", measured[index]);
+                writer.WriteNumber("expectedMm", expected[index]);
+                if (fromEnds[index] is { } predicted)
+                {
+                    writer.WriteNumber("predictedFromEndsMm", predicted);
+                    writer.WriteNumber("deviationFromEndsMm", measured[index] - predicted);
+                }
+                writer.WriteEndObject();
+            }
+            writer.WriteEndArray();
             if (estimate is not null)
             {
                 writer.WriteStartObject("bandEstimate");
@@ -405,6 +431,42 @@ internal static class CalibrationCommands
         };
 
         Vector3 Rgb(int offset) => new(pixels[offset + 2], pixels[offset + 1], pixels[offset]);
+    }
+
+    /// <summary>Radii of the six wide-band edges under the target's own (start) geometry,
+    /// in the same inner/outer order as <see cref="CalibrationRingFitter.WideBandEdgeOrder"/>.</summary>
+    private static double[] ExpectedWideEdges(CalibrationTarget target, IReadOnlyList<int> order)
+    {
+        int count = target.VisibleRings.Count;
+        if (order.Any(id => id >= 2 * count))
+            throw new ArgumentException("This record's band layout is not the six-edge coarse target.");
+        return order.Select(id => id < count
+            ? target.VisibleRings[id].InnerRadiusMm
+            : target.VisibleRings[id - count].RadiusMm + target.VisibleRings[id - count].WidthMm / 2).ToArray();
+    }
+
+    /// <summary>Edges 2-5 predicted from the measured first and last edges. Each edge's place
+    /// between them comes from the start geometry in squared radius, which is linear in
+    /// track position at constant pitch, the same interpolation CalibrationRingFitter uses.</summary>
+    private static double?[] PredictInteriorEdges(double[] expected, double[] measured)
+    {
+        var predicted = new double?[measured.Length];
+        double e0 = expected[0] * expected[0], e1 = expected[^1] * expected[^1];
+        double r0 = measured[0] * measured[0], r1 = measured[^1] * measured[^1];
+        if (e1 <= e0) return predicted;
+        for (int index = 1; index < measured.Length - 1; index++)
+        {
+            double fraction = (expected[index] * expected[index] - e0) / (e1 - e0);
+            predicted[index] = Math.Sqrt((1 - fraction) * r0 + fraction * r1);
+        }
+        return predicted;
+    }
+
+    private static void WriteNumbers(Utf8JsonWriter writer, string name, IEnumerable<double> values)
+    {
+        writer.WriteStartArray(name);
+        foreach (double value in values) writer.WriteNumberValue(value);
+        writer.WriteEndArray();
     }
 
     private static double[] ReadMatrix(JsonElement array)

@@ -739,6 +739,25 @@ def calib_coarse(name: str, body: dict) -> dict:
                          "--output", str(result_path)], result_path, timeout=900)
 
 
+def calib_expected(name: str) -> dict:
+    """Guide radii of the six coarse band edges under the session's start geometry (cached)."""
+    folder = calib_dir(name)
+    cached = read_json(folder / "expected.json")
+    if cached and cached.get("expectedEdgesMm"):
+        return cached
+    record = folder / "target.calibration.json"
+    if not record.exists():
+        raise ApiError(409, "Generate the calibration target first.")
+    (folder / "expected.request.json").write_text(json.dumps({"expectedOnly": True}))
+    result_path = folder / "expected.json"
+    result_path.unlink(missing_ok=True)
+    result = run_cli_json(["calib-coarse", "--session", str(record), "--input", str(folder / "expected.request.json"),
+                           "--output", str(result_path)], result_path, timeout=120)
+    result.pop("cliOutput", None)
+    result_path.write_text(json.dumps(result))
+    return result
+
+
 def calib_list() -> list[dict]:
     items = []
     for folder in sorted(CFG.dir("calib").iterdir()):
@@ -758,6 +777,7 @@ def calib_list() -> list[dict]:
             "rectify": read_json(folder / "rectify.result.json"),
             "fit": translate_result(read_json(folder / "fit.result.json") or {}) or None,
             "coarse": translate_result(read_json(folder / "coarse.result.json") or {}) or None,
+            "expected": read_json(folder / "expected.json"),
             "target": read_json(folder / "target.result.json"),
         })
     return items
@@ -1041,6 +1061,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self._json(calib_fit(name, self._body_json()))
                 if action == "coarse":
                     return self._json(calib_coarse(name, self._body_json()))
+                if action == "expected":
+                    return self._json(calib_expected(name))
         raise ApiError(404, "Unknown API route.")
 
 
