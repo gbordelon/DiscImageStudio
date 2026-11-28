@@ -62,7 +62,7 @@ Options: `--device /dev/sr0`, `--backend growisofs|cdrskin`, `--token …`, `--h
    Brightness shifts the black/white threshold, so it only changes mid-greys.
    There is no start-angle control: the drive starts writing at an arbitrary rotation, so the burned
    picture has no fixed "up" relative to anything but the label print.
- pick your picture and the new preset. Run **Projection preview**, then **Generate ISO**.
+   Then pick the new preset, run **Projection preview**, then **Generate ISO**.
    The simulated read-back preview is made automatically.
 5. **Burn** the ISO. Each burn is logged to `<work>/logs/burns.jsonl` with the media details.
 
