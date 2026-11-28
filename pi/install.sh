@@ -79,6 +79,9 @@ if [[ "$answer" =~ ^[Yy] ]]; then
 Description=Disc Image Studio web UI (Pi burn station)
 After=network-online.target
 Wants=network-online.target
+# Do not start until the drive holding the work folder is mounted; otherwise the
+# server would quietly create an empty work folder on the SD card at the same path.
+RequiresMountsFor=$WORK
 
 [Service]
 User=$USER
