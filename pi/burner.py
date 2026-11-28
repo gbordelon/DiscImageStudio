@@ -225,11 +225,10 @@ def check_fit(info: MediaInfo, image_path: str, family: str = "dvd") -> list[str
 
 
 def default_backend(family: str, audio: bool = False) -> str:
-    """growisofs for DVD. For CD audio prefer wodim (cdrecord behaviour, the path the
-    project verified on real discs); otherwise cdrskin."""
-    if family != "cd":
-        return "growisofs"
-    return "wodim" if audio and shutil.which("wodim") else "cdrskin"
+    """growisofs for DVD, cdrskin for CD. wodim stays available when picked by hand, but it
+    needs to lock ~12 MB of memory, which an ordinary user cannot do without a raised
+    RLIMIT_MEMLOCK (see LimitMEMLOCK in the systemd unit written by install.sh)."""
+    return "cdrskin" if family == "cd" else "growisofs"
 
 
 def burn_command(backend: str, device: str, image_path: str, speed: int, dry_run: bool = False,

@@ -87,6 +87,9 @@ WorkingDirectory=$REPO/pi
 ExecStart=/usr/bin/python3 $REPO/pi/server.py --cli $CLI_DIR/disc-image-studio --work $WORK --port $PORT
 Restart=on-failure
 Nice=5
+# wodim locks its write buffer in memory; without this it fails with
+# "Cannot raise RLIMIT_MEMLOCK limits" / "Cannot get mmap".
+LimitMEMLOCK=infinity
 
 [Install]
 WantedBy=multi-user.target

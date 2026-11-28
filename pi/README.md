@@ -94,8 +94,12 @@ disc-image-studio calib-fit     --session target.calibration.json --input req.js
   image that does not fit.
 * Picture only → a CD-DA audio track, saved as big-endian `.raw`. Files + picture → a Mode 1 data ISO.
 * CD allows **4 tone levels** (real greys); DVD allows 2.
-* Burning uses one disc-at-once session: `cdrskin -sao -audio file.raw` (or `-data file.iso`), or
+* Burning uses one disc-at-once session: `cdrskin -sao -force -audio file.raw` (or `-data file.iso`), or
   `wodim -dao` if chosen. Never add `-swab` to a `.raw` track: byte-swapped audio gives a doubled picture.
+  * `-force` skips cdrskin's audio size test, which prices 2352-byte audio sectors as 2048-byte blocks and
+    rejects full-length tracks. The server's own check compares the exact sector count with the ATIP capacity first.
+  * `wodim` needs to lock about 12 MB of memory. It works under the systemd service (`LimitMEMLOCK=infinity`);
+    run by hand as a normal user it fails with "Cannot raise RLIMIT_MEMLOCK limits".
 * Calibration works the same as DVD (Coarse → Boundary → Fine). The CD coarse target needs the
   standard 1200 mm/s scan velocity.
 
