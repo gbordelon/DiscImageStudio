@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Disc Image Studio · Pi</title>
+<link rel="icon" href="data:,">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -111,7 +112,12 @@
         <button id="calibNewBtn" class="ghost">New session…</button>
       </div>
       <div id="calibNew" class="hidden sub">
-        <p class="muted">Creates a ReferenceCross target (concentric circles + crosshair) from the starting geometry. For Imation discs, start from the Ritek DVD-R preset if your media ID starts with RITEK, otherwise from the standard 12 cm DVD.</p>
+        <p class="muted">Calibration runs in up to three stages, each on a fresh disc. Start with <b>Coarse</b> for media without a measured preset: it finds the radii without tracing anything. Each stage's result becomes the next stage's starting geometry.</p>
+        <label>Stage <select id="calibStage">
+          <option value="coarse">1 · Coarse — wide bands with angle marks (start here for new media)</option>
+          <option value="boundary">2 · Boundary — light/dark regions with a wavy edge</option>
+          <option value="fine">3 · Fine — concentric rings and a crosshair (fits the pitch shape)</option>
+        </select></label>
         <div class="row">
           <label>Name <input id="calibName" placeholder="imation-ritek-g05"></label>
           <label>Media ID <input id="calibMediaId" placeholder="from Check disc"></label>
@@ -134,7 +140,10 @@
           <span>Edit:</span>
           <label><input type="radio" name="calibMode" value="outer" checked> Outer edge <b id="nOuter">0</b></label>
           <label><input type="radio" name="calibMode" value="hole"> Centre hole <b id="nHole">0</b></label>
-          <label><input type="radio" name="calibMode" value="curve"> Curve points <b id="nCurve">0</b></label>
+          <label data-stage="coarse"><input type="radio" name="calibMode" value="bands"> Band edges <b id="nBands">0</b>/6</label>
+          <label data-stage="boundary"><input type="radio" name="calibMode" value="boundary"> Boundary <b id="nBoundary">0</b></label>
+          <button data-stage="boundary" id="newSegment" class="ghost">New segment</button>
+          <label data-stage="fine"><input type="radio" name="calibMode" value="curve"> Curve points <b id="nCurve">0</b></label>
           <button id="undoPt" class="ghost">Undo last</button>
           <button id="clearPts" class="ghost">Clear mode</button>
           <button id="zoomFit" class="ghost">Fit view</button>
@@ -148,11 +157,22 @@
         <div id="canvasWrap"><canvas id="calibCanvas"></canvas></div>
         <p class="muted">Click to add a point · drag a point to move it · wheel to zoom · drag empty space (or hold Shift) to pan.</p>
         <div class="row">
-          <label class="check"><input type="checkbox" id="fitPitch" checked> Fit cubic pitch</label>
-          <button id="fitBtn" class="primary" disabled>Reverse-infer parameters</button>
+          <button data-stage="coarse" id="coarseBtn" class="primary" disabled>Estimate radii and read angle marks</button>
+          <label data-stage="fine" class="check"><input type="checkbox" id="fitPitch" checked> Fit cubic pitch</label>
+          <button data-stage="boundary fine" id="fitBtn" class="primary" disabled>Reverse-infer parameters</button>
           <span id="fitInfo" class="muted"></span>
         </div>
+        <div id="coarseResult"></div>
         <div id="candidates"></div>
+        <div id="nextStage" class="hidden sub">
+          <h3>Next disc</h3>
+          <p class="muted" id="nextStageText"></p>
+          <div class="row">
+            <button id="nextBoundary">Boundary stage with these radii</button>
+            <button id="nextFine">Fine stage with these values</button>
+            <button id="nextCoarse" class="ghost">Repeat coarse stage</button>
+          </div>
+        </div>
         <div id="savePreset" class="hidden sub">
           <h3>Save as preset</h3>
           <div class="row">

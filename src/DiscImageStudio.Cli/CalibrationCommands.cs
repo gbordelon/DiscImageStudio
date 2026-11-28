@@ -1,7 +1,9 @@
 using System.Globalization;
+using System.Numerics;
 using System.Text.Json;
 using DiscImageStudio.Core.Calibration;
 using DiscImageStudio.Dvd;
+using DiscImageStudio.ImageIO;
 
 namespace DiscImageStudio.Cli;
 
@@ -9,9 +11,11 @@ namespace DiscImageStudio.Cli;
 /// Headless DVD calibration workflow for the Raspberry Pi web front end.
 /// Each command reads one JSON request file and writes one JSON result file, so the
 /// browser-side point editor can drive the same Core fitters the WPF workspace uses:
-///   calib-target  : ReferenceCross target ISO plus its .calibration.json record
+///   calib-target  : coarse (AngleSweepBands), boundary (WavyBoundary) or fine
+///                   (ReferenceCross) target ISO plus its .calibration.json record
 ///   calib-rectify : photo outer-edge / centre-hole pixels to a disc-mm homography
-///   calib-fit     : rectified curve points (mm, Y down) to fitted disc parameters
+///   calib-coarse  : six band edges on one ray to radii, refined by the angle marks
+///   calib-fit     : rectified curve points or boundary segments (mm, Y down) to fitted parameters
 /// Only DVD is wired up here; CD and Blu-ray stay in the desktop application.
 /// </summary>
 internal static class CalibrationCommands
@@ -22,9 +26,10 @@ internal static class CalibrationCommands
 
     internal static readonly (string Name, string Description)[] Commands =
     [
-        ("calib-target", "Write a DVD ReferenceCross calibration ISO and its .calibration.json record"),
+        ("calib-target", "Write a DVD calibration target ISO (coarse, boundary or fine) and its record"),
         ("calib-rectify", "Fit the photo homography from outer-edge and centre-hole pixel points"),
-        ("calib-fit", "Fit DVD radii and cubic pitch from rectified curve points"),
+        ("calib-coarse", "Estimate DVD radii from six wide-band edges and the angle marks"),
+        ("calib-fit", "Fit DVD radii and cubic pitch from a crosshair arm or boundary segments"),
     ];
 
     internal static bool Handles(string command) =>
@@ -38,6 +43,7 @@ internal static class CalibrationCommands
         {
             "calib-target" => Target(options),
             "calib-rectify" => Rectify(options),
+            "calib-coarse" => Coarse(options),
             "calib-fit" => Fit(options),
             _ => throw new ArgumentException($"Unknown calibration command '{arguments[0]}'."),
         };
@@ -45,7 +51,7 @@ internal static class CalibrationCommands
 
     // --input request.json --iso-output target.iso
     // { innerRadiusMm, outerRadiusMm, totalSectors, usableSectors?, channelBitNm?,
-    //   pitchLinear?, pitchQuadratic?, pitchCubic? }
+    //   pitchLinear?, pitchQuadratic?, pitchCubic?, artwork?: "fine" | "boundary" | "coarse" }
     private static int Target(Dictionary<string, string> options)
     {
         using JsonDocument request = ReadRequest(options);
@@ -70,7 +76,19 @@ internal static class CalibrationCommands
             UsableSectors: usableSectors);
         parameters.Validate();
 
-        CalibrationTarget target = CalibrationTarget.Create(parameters, artwork: CalibrationArtwork.ReferenceCross);
+        string stage = root.TryGetProperty("artwork", out JsonElement artworkName) && artworkName.ValueKind == JsonValueKind.String
+            ? artworkName.GetString()!.ToLowerInvariant() : "fine";
+        CalibrationArtwork artwork = stage switch
+        {
+            "fine" or "reference-cross" => CalibrationArtwork.ReferenceCross,
+            "boundary" or "wavy-boundary" => CalibrationArtwork.WavyBoundary,
+            "coarse" or "angle-sweep" => CalibrationArtwork.AngleSweepBands,
+            _ => throw new ArgumentException($"Unknown artwork '{stage}'. Use coarse, boundary or fine."),
+        };
+        if (artwork == CalibrationArtwork.AngleSweepBands && !CalibrationWideBandPattern.SupportsAngleSweep(parameters))
+            throw new ArgumentException("These disc parameters do not support the coarse angle-band target.");
+
+        CalibrationTarget target = CalibrationTarget.Create(parameters, artwork: artwork);
         DvdStreamingOptions dvd = new(
             checked((uint)parameters.Sectors),
             parameters.InnerRadiusMm,
@@ -89,7 +107,11 @@ internal static class CalibrationCommands
         try
         {
             DvdImageGenerator.GenerateCalibration(target, isoPath, dvd);
-            CalibrationSession session = new(target, [], new CalibrationFitOptions(RadiusRangeMm: 0.02));
+            // Same initial search settings the desktop workspace uses for each stage.
+            CalibrationFitOptions fitOptions = artwork == CalibrationArtwork.WavyBoundary
+                ? new CalibrationFitOptions(RadiusRangeMm: 0.01, AutoRange: false)
+                : new CalibrationFitOptions(RadiusRangeMm: 0.02);
+            CalibrationSession session = new(target, [], fitOptions);
             CalibrationSessionJson.Save(recordPath, session);
         }
         catch
@@ -106,6 +128,7 @@ internal static class CalibrationCommands
             writer.WriteString("iso", isoPath);
             writer.WriteString("record", recordPath);
             writer.WriteString("targetId", target.Id);
+            writer.WriteString("artwork", target.Artwork.ToString());
             WriteParameters(writer, "parameters", parameters);
         });
         Console.WriteLine($"calibration target written: {isoPath}");
@@ -146,34 +169,65 @@ internal static class CalibrationCommands
     }
 
     // --session target.calibration.json --input request.json --output result.json
-    // { points: [[xMm,yMm],...] (rectified, disc centre origin, Y down, inside to outside),
-    //   fitPitch?: true, autoRange?: true, radiusRangeMm?: 0.02 }
+    // Crosshair (fine) record:  { points: [[xMm,yMm],...] inside to outside, fitPitch?, autoRange?, radiusRangeMm? }
+    // Boundary record:          { segments: [[[xMm,yMm],...], ...] } each a continuous traced boundary piece
+    // Coordinates are rectified millimetres from the disc centre, Y down.
     private static int Fit(Dictionary<string, string> options)
     {
         CalibrationSession session = CalibrationSessionJson.Load(Require(options, "session"));
         CalibrationTarget target = session.Target;
         if (target.Parameters.Kind != CalibrationDiscKind.Dvd)
             throw new ArgumentException("calib-fit currently supports DVD calibration records only.");
-        if (target.HasBoundaryPattern || !target.HasCrossArms)
-            throw new ArgumentException("This record is not a cross or single-line target; use the desktop application.");
+        if (!target.HasCrossArms && !target.HasBoundaryPattern)
+            throw new ArgumentException("This record has no crosshair or boundary to trace; use calib-coarse for band targets.");
 
         using JsonDocument request = ReadRequest(options);
         JsonElement root = request.RootElement;
-        CalibrationPoint[] points = ReadPoints(root.GetProperty("points"));
-        bool fitPitch = OptionalBool(root, "fitPitch", true);
-        bool auto = OptionalBool(root, "autoRange", true);
-        double range = OptionalDouble(root, "radiusRangeMm", session.FitOptions?.RadiusRangeMm ?? 0.02);
-
-        CalibrationFitOptions fitOptions = (session.FitOptions ?? new CalibrationFitOptions()) with
+        CalibrationFitResult result;
+        double usedRange;
+        CalibrationPoint[] points;
+        int armCount;
+        if (target.HasBoundaryPattern)
         {
-            SearchCenter = null,
-            RadiusRangeMm = range,
-            FitDvdPitch = fitPitch && !target.HasSingleRadialLine,
-            AdaptiveRobustScale = true,
-            AutoRange = auto,
-        };
-        CalibrationCrossTrace[] traces = [new(0, points)];
-        (CalibrationFitResult result, double usedRange) = FitWithAutoRange(target, traces, fitOptions, auto);
+            if (!root.TryGetProperty("segments", out JsonElement segmentArray) || segmentArray.ValueKind != JsonValueKind.Array)
+                throw new ArgumentException("Boundary records need 'segments': a list of point lists.");
+            var segments = new List<CalibrationBoundarySegment>();
+            foreach (JsonElement segment in segmentArray.EnumerateArray())
+            {
+                CalibrationPoint[] segmentPoints = ReadPoints(segment);
+                if (segmentPoints.Length > 0) segments.Add(new CalibrationBoundarySegment(segments.Count, segmentPoints));
+            }
+            // Desktop defaults for boundary records: fixed ±0.01 mm box, no pitch refit.
+            CalibrationFitOptions fitOptions = (session.FitOptions ?? new CalibrationFitOptions(RadiusRangeMm: 0.01)) with
+            {
+                SearchCenter = null,
+                RadiusRangeMm = Math.Min(OptionalDouble(root, "radiusRangeMm", session.FitOptions?.RadiusRangeMm ?? 0.01),
+                    CalibrationBoundaryFitter.MaximumRadiusRangeMm),
+                FitDvdPitch = false,
+                AdaptiveRobustScale = true,
+                AutoRange = false,
+            };
+            result = CalibrationBoundaryFitter.Fit(target, segments, fitOptions);
+            usedRange = fitOptions.RadiusRangeMm;
+            points = segments.SelectMany(segment => segment.Points).ToArray();
+            armCount = 2;
+        }
+        else
+        {
+            points = ReadPoints(root.GetProperty("points"));
+            bool auto = OptionalBool(root, "autoRange", true);
+            CalibrationFitOptions fitOptions = (session.FitOptions ?? new CalibrationFitOptions()) with
+            {
+                SearchCenter = null,
+                RadiusRangeMm = OptionalDouble(root, "radiusRangeMm", session.FitOptions?.RadiusRangeMm ?? 0.02),
+                FitDvdPitch = OptionalBool(root, "fitPitch", true) && !target.HasSingleRadialLine,
+                AdaptiveRobustScale = true,
+                AutoRange = auto,
+            };
+            CalibrationCrossTrace[] traces = [new(0, points)];
+            (result, usedRange) = FitWithAutoRange(target, traces, fitOptions, auto);
+            armCount = 1;
+        }
 
         double[] radii = points.Select(p => Math.Sqrt(p.X * p.X + p.Y * p.Y)).ToArray();
         double minRadius = radii.Length > 0 ? radii.Min() : 0;
@@ -183,26 +237,26 @@ internal static class CalibrationCommands
         {
             writer.WriteBoolean("succeeded", result.Succeeded);
             writer.WriteBoolean("boundaryLimited", result.BoundaryLimited);
+            writer.WriteString("artwork", target.Artwork.ToString());
             writer.WriteNumber("radiusRangeMm", usedRange);
             writer.WriteNumber("pointCount", points.Length);
-            writer.WriteStartArray("warnings");
-            foreach (string warning in result.Warnings) writer.WriteStringValue(warning);
-            writer.WriteEndArray();
+            WriteStrings(writer, "warnings", result.Warnings);
             writer.WriteStartArray("candidates");
             foreach (CalibrationFitCandidate candidate in result.Candidates)
             {
                 writer.WriteStartObject();
-                bool accepted = double.IsFinite(candidate.RmsErrorMm) && double.IsFinite(candidate.MaxErrorMm)
-                    && candidate.RmsErrorMm <= AcceptedRmsMm && candidate.MaxErrorMm <= AcceptedMaxMm;
-                writer.WriteBoolean("best", result.Succeeded && candidate.Parameters == result.BestParameters
-                    && candidate.RotationRadians == result.RotationRadians);
-                writer.WriteBoolean("residualAccepted", accepted);
+                bool best = result.Succeeded && candidate.Parameters == result.BestParameters
+                    && candidate.RotationRadians == result.RotationRadians;
+                writer.WriteBoolean("best", best);
+                // Boundary records only verify the best candidate; others are for comparison.
+                writer.WriteBoolean("comparisonOnly", target.HasBoundaryPattern && !best);
+                writer.WriteBoolean("residualAccepted", ResidualAccepted(candidate.RmsErrorMm, candidate.MaxErrorMm));
                 writer.WriteNumber("rmsErrorMm", Finite(candidate.RmsErrorMm));
                 writer.WriteNumber("maxErrorMm", Finite(candidate.MaxErrorMm));
                 writer.WriteNumber("outlierCount", candidate.OutlierCount);
                 writer.WriteNumber("rotationRadians", candidate.RotationRadians);
                 WriteParameters(writer, "parameters", candidate.Parameters);
-                WriteOutline(writer, target, candidate, points, minRadius, maxRadius);
+                WriteOutlines(writer, target, candidate, points, minRadius, maxRadius, armCount);
                 writer.WriteEndObject();
             }
             writer.WriteEndArray();
@@ -212,6 +266,154 @@ internal static class CalibrationCommands
                 $"fit: {result.Candidates.Count} candidates, best rms {result.RmsErrorMm:0.###} mm")
             : "fit did not pass: " + string.Join(" | ", result.Warnings));
         return result.Succeeded ? 0 : 2;
+    }
+
+    // --session target.calibration.json --input request.json --output result.json
+    // { photo: "photo.jpg", discToSourceMatrix9: [9 numbers], edges: [[xMm,yMm] x 6],
+    //   physicalRadiusMm?: 60 }
+    // edges are the six wide-band boundaries clicked along one radius from the centre
+    // outwards (band 1 inner, band 1 outer, band 2 inner, ...), in rectified millimetres.
+    private static int Coarse(Dictionary<string, string> options)
+    {
+        CalibrationSession session = CalibrationSessionJson.Load(Require(options, "session"));
+        CalibrationTarget target = session.Target;
+        if (!target.HasAngleSweep)
+            throw new ArgumentException("calib-coarse needs a coarse (angle-band) calibration record.");
+
+        using JsonDocument request = ReadRequest(options);
+        JsonElement root = request.RootElement;
+        CalibrationPoint[] edges = ReadPoints(root.GetProperty("edges"));
+        IReadOnlyList<int> order = CalibrationRingFitter.WideBandEdgeOrder;
+        if (edges.Length != order.Count)
+            throw new ArgumentException($"Mark exactly {order.Count} band edges (inner and outer edge of each band).");
+        double physicalRadius = OptionalDouble(root, "physicalRadiusMm", 60);
+
+        var observations = new CalibrationRingObservation[edges.Length];
+        double previous = 0;
+        for (int index = 0; index < edges.Length; index++)
+        {
+            double radius = Math.Sqrt(edges[index].X * edges[index].X + edges[index].Y * edges[index].Y);
+            if (radius < 7.5 || radius > physicalRadius)
+                throw new ArgumentException($"Edge {index + 1} is outside the disc between the hole and the rim.");
+            if (radius <= previous)
+                throw new ArgumentException($"Edge {index + 1} must be further out than edge {index}; mark them from the centre outwards.");
+            previous = radius;
+            observations[index] = new CalibrationRingObservation(order[index], radius, [edges[index]]);
+        }
+
+        CalibrationFitResult radial = CalibrationRingFitter.Fit(target, observations);
+        CalibrationFitCandidate? estimate = radial.Candidates.FirstOrDefault();
+        bool radialAccepted = radial.Succeeded && estimate is not null
+            && estimate.Parameters.InnerRadiusMm >= 7.5 && estimate.Parameters.OuterRadiusMm <= physicalRadius
+            && ResidualAccepted(estimate.RmsErrorMm, estimate.MaxErrorMm);
+        double[] bearings = edges.Select(p => Math.Atan2(p.Y, p.X) * 180 / Math.PI).ToArray();
+        bool oneRay = bearings.All(a => bearings.All(b => Math.Abs(Math.IEEERemainder(a - b, 360)) <= 3));
+
+        CalibrationAngleSweepResult? sweep = null;
+        string? sweepSkipped = null;
+        if (!radialAccepted) sweepSkipped = "The band-edge estimate did not pass, so the angle marks were not read.";
+        else if (!oneRay) sweepSkipped = "The six edges are not on one radius (within 3 degrees), so the angle marks were not read.";
+        else
+        {
+            CalibrationPhotoTransform transform = new(ReadMatrix(root.GetProperty("discToSourceMatrix9")));
+            string photoPath = ResolveBeside(Require(options, "session"), root.GetProperty("photo").GetString());
+            BgraRaster photo = RasterCodec.LoadBgra32(photoPath, maxFileBytes: 64L * 1024 * 1024);
+            sweep = CalibrationAngleSweepReader.Read(target, observations, physicalRadius + 3,
+                CreatePhotoSampler(photo, transform));
+        }
+
+        CalibrationParameters? corrected = sweep?.Corrected is { } c
+            && c.InnerRadiusMm >= 7.5 && c.OuterRadiusMm <= physicalRadius && c.OuterRadiusMm > c.InnerRadiusMm ? c : null;
+        CalibrationParameters? chosen = corrected ?? (radialAccepted ? estimate!.Parameters : null);
+
+        WriteResult(options, writer =>
+        {
+            writer.WriteBoolean("succeeded", chosen is not null);
+            writer.WriteBoolean("bandEstimateAccepted", radialAccepted);
+            writer.WriteBoolean("edgesOnOneRay", oneRay);
+            WriteStrings(writer, "warnings", radial.Warnings);
+            if (estimate is not null)
+            {
+                writer.WriteStartObject("bandEstimate");
+                writer.WriteNumber("rmsErrorMm", Finite(estimate.RmsErrorMm));
+                writer.WriteNumber("maxErrorMm", Finite(estimate.MaxErrorMm));
+                WriteParameters(writer, "parameters", estimate.Parameters);
+                writer.WriteEndObject();
+            }
+            writer.WriteStartObject("angleMarks");
+            writer.WriteString("status", sweep?.Status.ToString() ?? "NotRead");
+            if (sweepSkipped is not null) writer.WriteString("reason", sweepSkipped);
+            writer.WriteNumber("stationCount", sweep?.StationCount ?? 0);
+            writer.WriteNumber("coverageDegrees", Finite(sweep?.CoverageDegrees ?? 0));
+            if (corrected is not null) WriteParameters(writer, "corrected", corrected);
+            writer.WriteEndObject();
+            if (chosen is not null)
+            {
+                // Wide bands assume constant pitch: only the radii are new measurements.
+                // Keep the target's own sectors and pitch shape for the next target.
+                WriteParameters(writer, "next", target.Parameters with
+                {
+                    InnerRadiusMm = chosen.InnerRadiusMm,
+                    OuterRadiusMm = chosen.OuterRadiusMm,
+                });
+                writer.WriteString("nextSource", corrected is not null ? "angleMarks" : "bandEdges");
+            }
+        });
+        Console.WriteLine(chosen is null
+            ? "coarse estimate did not pass: " + string.Join(" | ", radial.Warnings)
+            : string.Create(CultureInfo.InvariantCulture,
+                $"coarse: {chosen.InnerRadiusMm:0.######} / {chosen.OuterRadiusMm:0.######} mm ({(corrected is not null ? "angle marks" : "band edges only")})"));
+        return chosen is null ? 2 : 0;
+    }
+
+    /// <summary>RGB in [0,1] at disc millimetres (Y down), sampled straight from the
+    /// unrectified photo through the homography; zero outside the photo.</summary>
+    private static Func<double, double, Vector3> CreatePhotoSampler(BgraRaster photo, CalibrationPhotoTransform transform)
+    {
+        int width = photo.Width, height = photo.Height;
+        byte[] pixels = photo.Pixels;
+        double[] m = transform.DiscToSourceMatrix9;
+        return (xMm, yMm) =>
+        {
+            double divisor = m[6] * xMm + m[7] * yMm + m[8];
+            double x = (m[0] * xMm + m[1] * yMm + m[2]) / divisor;
+            double y = (m[3] * xMm + m[4] * yMm + m[5]) / divisor;
+            if (!double.IsFinite(x) || !double.IsFinite(y) || x < 0 || y < 0 || x >= width - 1 || y >= height - 1)
+                return Vector3.Zero;
+            int x0 = (int)x, y0 = (int)y;
+            int top = 4 * (y0 * width + x0), bottom = top + 4 * width;
+            float fx = (float)(x - x0), fy = (float)(y - y0);
+            return Vector3.Lerp(Vector3.Lerp(Rgb(top), Rgb(top + 4), fx),
+                Vector3.Lerp(Rgb(bottom), Rgb(bottom + 4), fx), fy) * (1f / 255);
+        };
+
+        Vector3 Rgb(int offset) => new(pixels[offset + 2], pixels[offset + 1], pixels[offset]);
+    }
+
+    private static double[] ReadMatrix(JsonElement array)
+    {
+        if (array.ValueKind != JsonValueKind.Array || array.GetArrayLength() != 9)
+            throw new ArgumentException("discToSourceMatrix9 must hold 9 numbers; rectify the photo first.");
+        return array.EnumerateArray().Select(value => value.GetDouble()).ToArray();
+    }
+
+    /// <summary>The photo must sit in the same folder as the calibration record.</summary>
+    private static string ResolveBeside(string recordPath, string? fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName) || Path.GetFileName(fileName) != fileName)
+            throw new ArgumentException("photo must be a file name in the calibration folder.");
+        string folder = Path.GetDirectoryName(Path.GetFullPath(recordPath)) ?? ".";
+        return Path.Combine(folder, fileName);
+    }
+
+    private static bool ResidualAccepted(double rms, double max) =>
+        double.IsFinite(rms) && double.IsFinite(max) && rms <= AcceptedRmsMm && max <= AcceptedMaxMm;
+
+    private static void WriteStrings(Utf8JsonWriter writer, string name, IEnumerable<string> values)
+    {
+        writer.WriteStartArray(name);
+        foreach (string value in values) writer.WriteStringValue(value);
+        writer.WriteEndArray();
     }
 
     /// <summary>Same widening ladder as the desktop CalibrationViewModel: a boundary-clamped
@@ -239,15 +441,19 @@ internal static class CalibrationCommands
         return (best ?? last ?? CalibrationCrossFitter.Fit(target, traces, options), bestRange);
     }
 
-    private static void WriteOutline(Utf8JsonWriter writer, CalibrationTarget target,
-        CalibrationFitCandidate candidate, CalibrationPoint[] observed, double minRadius, double maxRadius)
+    private static void WriteOutlines(Utf8JsonWriter writer, CalibrationTarget target,
+        CalibrationFitCandidate candidate, CalibrationPoint[] observed, double minRadius, double maxRadius, int armCount)
     {
-        writer.WriteStartArray("outline");
-        IReadOnlyList<CalibrationPoint> outline = [];
+        var outlines = new List<IReadOnlyList<CalibrationPoint>>();
         if (maxRadius > minRadius && minRadius > 0)
+            for (int arm = 0; arm < armCount; arm++)
+                outlines.Add(CalibrationCrossPrediction.GetOutline(target, candidate.Parameters,
+                    minRadius, maxRadius, candidate.RotationRadians, armIndex: arm));
+
+        writer.WriteStartArray("outlines");
+        foreach (IReadOnlyList<CalibrationPoint> outline in outlines)
         {
-            outline = CalibrationCrossPrediction.GetOutline(target, candidate.Parameters,
-                minRadius, maxRadius, candidate.RotationRadians, armIndex: 0);
+            writer.WriteStartArray();
             int stride = Math.Max(1, (int)Math.Ceiling(outline.Count / (double)MaxOutlinePoints));
             for (int index = 0; index < outline.Count; index++)
             {
@@ -257,16 +463,18 @@ internal static class CalibrationCommands
                 writer.WriteNumberValue(outline[index].Y);
                 writer.WriteEndArray();
             }
+            writer.WriteEndArray();
         }
         writer.WriteEndArray();
 
         // A point beyond a small multiple of the mean residual is visibly off the prediction.
         writer.WriteStartArray("outlierIndices");
-        if (outline.Count >= 2)
+        if (outlines.Count > 0 && outlines.All(outline => outline.Count >= 2))
         {
             double threshold = Math.Max(0.2, Finite(candidate.RmsErrorMm) * 2.5);
             for (int index = 0; index < observed.Length; index++)
-                if (DistanceToPolyline(observed[index], outline) > threshold) writer.WriteNumberValue(index);
+                if (outlines.Min(outline => DistanceToPolyline(observed[index], outline)) > threshold)
+                    writer.WriteNumberValue(index);
         }
         writer.WriteEndArray();
     }

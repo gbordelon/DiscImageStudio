@@ -192,7 +192,7 @@ async function refreshFiles() {
 async function refreshPresets() {
   S.presets = await api("GET", "presets");
   fillPresetSelect($("genPreset"), "dvd-5-120mm");
-  fillPresetSelect($("calibPreset"), "ritek-dvd-r-e-series");
+  fillPresetSelect($("calibPreset"), "dvd-5-120mm");
   if (!$("genGeometry").dataset.touched) setGeometry($("genGeometry"), presetById($("genPreset").value));
   setGeometry($("calibGeometry"), presetById($("calibPreset").value));
   $("presetTable").innerHTML = allPresets().map((p) => `<tr><td>${esc(p.label)}</td>
@@ -310,24 +310,32 @@ async function generateIso() {
 }
 
 // ------------------------------------------------------------------ calibration editor
+const STAGE_LABEL = { coarse: "Coarse", boundary: "Boundary", fine: "Fine" };
+
 const Calib = (() => {
   const RECT_RADIUS_MM = 62;   // rectified canvas half-width
   const RECT_SIZE = 1400;      // rectified canvas pixels
   const HIT_PX = 9;
+  const BAND_LABELS = ["1 inner", "1 outer", "2 inner", "2 outer", "3 inner", "3 outer"];
   let session = null;          // entry from /api/calib
+  let stage = "fine";
   let photo = null;            // HTMLImageElement
   let source = null;           // ImageData of the photo
   let rectCanvas = null;       // offscreen rectified photo
   let matrix = null, inverse = null; // disc mm -> photo px and back
-  let pts = { outer: [], hole: [], curve: [] };  // outer/hole in photo px, curve in disc mm
-  let fit = null, selected = 0;
+  // outer/hole in photo px; bands, curve and boundary segments in disc mm (Y down)
+  let pts = emptyPoints();
+  let currentSegment = 0;
+  let fit = null, coarse = null, selected = 0;
   let view = { scale: 1, ox: 0, oy: 0 };
   let drag = null;
   const canvas = $("calibCanvas");
   const ctx = canvas.getContext("2d");
 
+  function emptyPoints() { return { outer: [], hole: [], bands: [], curve: [], segments: [[]] }; }
   const mode = () => document.querySelector("input[name=calibMode]:checked").value;
   const rectified = () => $("showRect").checked && rectCanvas;
+  const mmModes = new Set(["bands", "curve", "boundary"]);
 
   function hom(m, x, y) {
     const d = m[6] * x + m[7] * y + m[8];
@@ -354,6 +362,15 @@ const Calib = (() => {
   const viewToMm = (p) => rectified() ? rectToMm(p) : hom(inverse, p[0], p[1]);
   const toScreen = ([x, y]) => [view.ox + x * view.scale, view.oy + y * view.scale];
   const toImage = (sx, sy) => [(sx - view.ox) / view.scale, (sy - view.oy) / view.scale];
+  const radius = (p) => Math.hypot(p[0], p[1]);
+  const bearing = (p) => Math.atan2(p[1], p[0]) * 180 / Math.PI;
+  const sortedCurve = () => [...pts.curve].sort((a, b) => radius(a) - radius(b));
+  const segmentsForFit = () => pts.segments.filter((s) => s.length > 0);
+  const boundaryCount = () => pts.segments.reduce((n, s) => n + s.length, 0);
+
+  function photoToViewSafe(p) {
+    try { return photoToView(p); } catch { return p; }
+  }
 
   function resize() {
     const ratio = window.devicePixelRatio || 1;
@@ -377,12 +394,18 @@ const Calib = (() => {
     draw();
   }
 
-  function dot(p, color, r = 4, ring = false) {
+  function dot(p, color, r = 4) {
     const [x, y] = toScreen(p);
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2);
-    if (ring) { ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.stroke(); }
-    else { ctx.fillStyle = color; ctx.fill(); ctx.strokeStyle = "#000"; ctx.lineWidth = 1; ctx.stroke(); }
+    ctx.fillStyle = color; ctx.fill(); ctx.strokeStyle = "#000"; ctx.lineWidth = 1; ctx.stroke();
+  }
+
+  function label(p, text, color) {
+    const [x, y] = toScreen(p);
+    ctx.font = "bold 12px system-ui";
+    ctx.lineWidth = 3; ctx.strokeStyle = "#000"; ctx.strokeText(text, x + 7, y - 6);
+    ctx.fillStyle = color; ctx.fillText(text, x + 7, y - 6);
   }
 
   function polyline(points, color, width = 2, dash = []) {
@@ -392,11 +415,11 @@ const Calib = (() => {
     ctx.strokeStyle = color; ctx.lineWidth = width; ctx.setLineDash(dash); ctx.stroke(); ctx.setLineDash([]);
   }
 
-  function circleMm(radius) {
+  function circleMm(r) {
     const out = [];
     for (let i = 0; i <= 180; i++) {
       const a = (i / 180) * Math.PI * 2;
-      out.push(mmToView([radius * Math.cos(a), radius * Math.sin(a)]));
+      out.push(mmToView([r * Math.cos(a), r * Math.sin(a)]));
     }
     return out;
   }
@@ -420,70 +443,126 @@ const Calib = (() => {
     const editing = mode();
     for (const p of pts.outer) dot(photoToViewSafe(p), "#ffd400", editing === "outer" ? 5 : 3);
     for (const p of pts.hole) dot(photoToViewSafe(p), "#ff4fd8", editing === "hole" ? 5 : 3);
+    if (!matrix) return;
+
+    if (stage === "coarse") {
+      if (pts.bands.length) {
+        const far = pts.bands[pts.bands.length - 1];
+        polyline([[0, 0], [far[0] * 61 / radius(far), far[1] * 61 / radius(far)]].map(mmToView), "rgba(0,200,240,.45)", 1, [3, 3]);
+      }
+      pts.bands.forEach((p, i) => { dot(mmToView(p), "#00c8f0", 4.5); label(mmToView(p), BAND_LABELS[i], "#00c8f0"); });
+      return;
+    }
     const candidate = fit?.candidates?.[selected];
-    if (matrix && candidate?.outline?.length) polyline(candidate.outline.map(mmToView), "#ff7a00", 2, [6, 4]);
-    if (matrix) {
-      const outliers = new Set(candidate?.outlierIndices || []);
+    const outlines = candidate?.outlines || (candidate?.outline ? [candidate.outline] : []);
+    for (const outline of outlines) if (outline.length) polyline(outline.map(mmToView), "#ff7a00", 2, [6, 4]);
+    const outliers = new Set(candidate?.outlierIndices || []);
+    if (stage === "fine") {
       sortedCurve().forEach((p, i) => dot(mmToView(p), outliers.has(i) ? "#ff3b30" : "#00c8f0", editing === "curve" ? 4.5 : 3));
+    } else {
+      let flat = 0;
+      const palette = ["#00c8f0", "#7cff6b", "#ffd400", "#c48bff", "#ff8fb1", "#6bd1ff"];
+      pts.segments.forEach((segment, s) => {
+        const color = palette[s % palette.length];
+        polyline(segment.map(mmToView), color, s === currentSegment ? 2 : 1.2);
+        segment.forEach((p) => { dot(mmToView(p), outliers.has(flat) ? "#ff3b30" : color, s === currentSegment ? 4.5 : 3); flat++; });
+        if (segment.length) label(mmToView(segment[0]), `S${s + 1}`, color);
+      });
     }
   }
 
-  function photoToViewSafe(p) {
-    try { return photoToView(p); } catch { return p; }
-  }
-
-  const radius = (p) => Math.hypot(p[0], p[1]);
-  const sortedCurve = () => [...pts.curve].sort((a, b) => radius(a) - radius(b));
-
+  // Returns { list, index } of the nearest editable point in the current mode.
   function nearest(sx, sy) {
     const m = mode();
-    const list = pts[m];
-    let best = -1, bestD = HIT_PX;
-    list.forEach((p, i) => {
-      if (m === "curve" && !matrix) return;
-      const [x, y] = toScreen(m === "curve" ? mmToView(p) : photoToViewSafe(p));
+    if (mmModes.has(m) && !matrix) return null;
+    const lists = m === "boundary" ? pts.segments : [pts[m]];
+    let best = null, bestD = HIT_PX;
+    lists.forEach((list) => list.forEach((p, i) => {
+      const [x, y] = toScreen(mmModes.has(m) ? mmToView(p) : photoToViewSafe(p));
       const d = Math.hypot(x - sx, y - sy);
-      if (d < bestD) { best = i; bestD = d; }
-    });
+      if (d < bestD) { best = { list, index: i }; bestD = d; }
+    }));
     return best;
+  }
+
+  function fitReady() {
+    if (!matrix) return false;
+    if (stage === "fine") return pts.curve.length >= 12;
+    if (stage === "boundary") {
+      const segs = segmentsForFit();
+      return segs.length > 0 && segs.every((s) => s.length >= 3) && (segs.length >= 4 || segs.some((s) => s.length >= 6));
+    }
+    return false;
   }
 
   function counts() {
     $("nOuter").textContent = pts.outer.length;
     $("nHole").textContent = pts.hole.length;
+    $("nBands").textContent = pts.bands.length;
     $("nCurve").textContent = pts.curve.length;
-    $("fitBtn").disabled = !matrix || pts.curve.length < 12;
+    $("nBoundary").textContent = `${boundaryCount()} pts · ${segmentsForFit().length} seg`;
+    $("fitBtn").disabled = !fitReady();
+    $("coarseBtn").disabled = !matrix || pts.bands.length !== 6;
     const needOuter = Math.max(0, 5 - pts.outer.length), needHole = Math.max(0, 5 - pts.hole.length);
     const edgesReady = !!photo && !needOuter && !needHole;
     const rectifyButton = $("rectifyBtn");
     rectifyButton.disabled = !edgesReady;
     rectifyButton.textContent = edgesReady ? (matrix ? "Rectify again" : "Rectify")
       : `Rectify (needs ${[needOuter && `${needOuter} more outer`, needHole && `${needHole} more hole`].filter(Boolean).join(", ")})`;
-    const m = mode();
-    $("calibHint").textContent = !photo ? "Step 1: upload a photo of the burned target (file picker above)."
-      : m === "outer" ? `Step 2 · Outer edge: click 8–16 points spread all the way around the disc's physical outer edge (not the burned area or a shadow).${needOuter ? ` ${needOuter} more needed.` : " Enough — switch to Centre hole."}`
-      : m === "hole" ? `Step 3 · Centre hole: click 6–12 points around the edge of the hole itself (not the printed or clear hub ring).${needHole ? ` ${needHole} more needed.` : " Enough — press Rectify."}`
-      : !matrix ? `Curve points come after rectifying. First select Outer edge and Centre hole above and place at least 5 points on each (now ${pts.outer.length} and ${pts.hole.length}), then press Rectify.`
-      : "Step 5 · Click along ONE crosshair arm from the inside out — at least 12 points, covering inner, middle and outer parts (60 % of the ring or more). Then press Reverse-infer parameters below.";
+    $("calibHint").textContent = hint(needOuter, needHole);
     renderSteps();
   }
 
-  let saveTimer = null;
+  function hint(needOuter, needHole) {
+    const m = mode();
+    if (!photo) return "Upload a photo of the burned target (file picker above).";
+    if (m === "outer") return `Outer edge: click 8–16 points spread all the way around the disc's physical outer edge (not the burned area or a shadow).${needOuter ? ` ${needOuter} more needed.` : " Enough — switch to Centre hole."}`;
+    if (m === "hole") return `Centre hole: click 6–12 points around the edge of the hole itself (not the printed or clear hub ring).${needHole ? ` ${needHole} more needed.` : " Enough — press Rectify."}`;
+    if (!matrix) return `Rectify first: place at least 5 Outer edge and 5 Centre hole points (now ${pts.outer.length} and ${pts.hole.length}), then press Rectify.`;
+    if (m === "bands") {
+      const n = pts.bands.length;
+      return n < 6
+        ? `Coarse: pick ONE direction from the centre where all three wide bands are clear, and click each band's inner and outer edge in turn, working outwards. Next: band ${BAND_LABELS[n].replace(" ", ", ")} edge. Click where the whole band meets the blank gap, not the fine stripes inside it.`
+        : "All six edges marked. Press “Estimate radii and read angle marks”. Drag a point to adjust it.";
+    }
+    if (m === "boundary") return `Boundary: trace the edge between the light and dark regions, wherever it is clear — wiggles and turns included. Click points along it in order. Where it disappears (glare), press “New segment” and continue at another clear stretch. Need one continuous segment of 6+ points spanning 55 % of the band width, or 4+ segments of 3+ points. Current: segment ${currentSegment + 1}.`;
+    return "Fine: click along ONE thin crosshair arm from the inside out, following its real curve — at least 12 points covering 60 % of the ring or more.";
+  }
+
+  // Editor state is snapshotted per session when it changes and written shortly after;
+  // switching sessions or leaving the page writes any pending snapshot first.
+  let saveTimer = null, pendingSave = null;
+  function scheduleSave() {
+    if (!session) return;
+    pendingSave = { name: session.name, body: JSON.stringify({ ...pts, matrix }) };
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => flushSave(), 300);
+  }
+  function flushSave(keepalive = false) {
+    clearTimeout(saveTimer);
+    const save = pendingSave;
+    pendingSave = null;
+    if (!save) return Promise.resolve();
+    return fetch(`/api/calib/${encodeURIComponent(save.name)}/editor`, {
+      method: "POST", keepalive, body: save.body,
+      headers: { "X-Token": S.token, "Content-Type": "application/json" },
+    }).catch(() => {});
+  }
+  window.addEventListener("pagehide", () => flushSave(true));
+
   function changed({ invalidateRect = false } = {}) {
     if (invalidateRect && matrix) {
       const wasRectified = !!rectified();
-      matrix = inverse = null; rectCanvas = null; fit = null;
+      matrix = inverse = null; rectCanvas = null; fit = null; coarse = null;
       $("showRect").checked = false; $("showRect").disabled = true;
-      $("candidates").innerHTML = ""; $("rectifyInfo").textContent = "Edges changed — rectify again.";
-      $("savePreset").classList.add("hidden");
+      $("candidates").innerHTML = ""; $("coarseResult").innerHTML = "";
+      $("rectifyInfo").textContent = "Edges changed — rectify again.";
+      $("savePreset").classList.add("hidden"); $("nextStage").classList.add("hidden");
       if (wasRectified) { view.fitted = false; fitView(); }
     }
     counts();
     draw();
-    clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => {
-      if (session) api("POST", `calib/${session.name}/editor`, { ...pts, matrix }).catch(() => {});
-    }, 800);
+    scheduleSave();
   }
 
   function onPointerDown(event) {
@@ -491,8 +570,8 @@ const Calib = (() => {
     canvas.setPointerCapture(event.pointerId);
     const rect = canvas.getBoundingClientRect();
     const sx = event.clientX - rect.left, sy = event.clientY - rect.top;
-    const hit = event.shiftKey || event.button !== 0 ? -1 : nearest(sx, sy);
-    drag = { sx, sy, hit, moved: false, ox: view.ox, oy: view.oy, pan: hit < 0 };
+    const hit = event.shiftKey || event.button !== 0 ? null : nearest(sx, sy);
+    drag = { sx, sy, hit, moved: false, ox: view.ox, oy: view.oy, pan: !hit };
   }
 
   function onPointerMove(event) {
@@ -507,10 +586,8 @@ const Calib = (() => {
       draw();
       return;
     }
-    const m = mode();
     const p = toImage(sx, sy);
-    if (m === "curve") pts.curve[drag.hit] = viewToMm(p);
-    else pts[m][drag.hit] = viewToPhoto(p);
+    drag.hit.list[drag.hit.index] = mmModes.has(mode()) ? viewToMm(p) : viewToPhoto(p);
     draw();
   }
 
@@ -520,23 +597,37 @@ const Calib = (() => {
     drag = null;
     const m = mode();
     if (d.moved) {
-      if (!d.pan) changed({ invalidateRect: m !== "curve" });
+      if (!d.pan) changed({ invalidateRect: !mmModes.has(m) });
       return;
     }
     if (event.shiftKey || event.button !== 0) return;
     const p = toImage(d.sx, d.sy);
-    if (m === "curve") {
-      if (!matrix) { toast("Rectify the photo first.", true); return; }
-      const mm = viewToMm(p);
-      if (radius(mm) < 15 || radius(mm) > 61) { toast("That point is outside the recordable ring.", true); return; }
-      pts.curve.push(mm);
-      changed();
-    } else {
+    if (!mmModes.has(m)) {
       const [x, y] = viewToPhoto(p);
       if (x < 0 || y < 0 || x > photo.naturalWidth || y > photo.naturalHeight) return;
       pts[m].push([x, y]);
       changed({ invalidateRect: true });
+      return;
     }
+    if (!matrix) { toast("Rectify the photo first.", true); return; }
+    const mm = viewToMm(p);
+    if (radius(mm) < 15 || radius(mm) > 61) { toast("That point is outside the recordable ring.", true); return; }
+    if (m === "bands") {
+      if (pts.bands.length >= 6) { toast("All six edges are marked. Drag one to adjust, or Undo.", true); return; }
+      const last = pts.bands[pts.bands.length - 1];
+      if (last && radius(mm) <= radius(last)) { toast(`Edge ${BAND_LABELS[pts.bands.length]} must be further out than ${BAND_LABELS[pts.bands.length - 1]}.`, true); return; }
+      const first = pts.bands[0];
+      if (first && Math.abs(((bearing(mm) - bearing(first) + 540) % 360) - 180) > 3) {
+        toast("Keep all six edges on one line from the centre (within 3°). Follow the guide line.", true);
+        return;
+      }
+      pts.bands.push(mm);
+    } else if (m === "boundary") {
+      pts.segments[currentSegment].push(mm);
+    } else {
+      pts.curve.push(mm);
+    }
+    changed();
   }
 
   function onWheel(event) {
@@ -605,18 +696,37 @@ const Calib = (() => {
     $("showRect").disabled = !m;
   }
 
+  const stageMode = () => ({ coarse: "bands", boundary: "boundary", fine: "curve" }[stage]);
+
+  function applyStageVisibility() {
+    for (const el of document.querySelectorAll("#calibWork [data-stage]")) {
+      el.classList.toggle("hidden", !el.dataset.stage.split(" ").includes(stage));
+    }
+    const current = mode();
+    if (!["outer", "hole", stageMode()].includes(current)) document.querySelector("input[name=calibMode][value=outer]").checked = true;
+  }
+
   async function open(entry) {
+    await flushSave();
     session = entry;
+    stage = entry?.state?.stage || "fine";
     photo = source = rectCanvas = null;
-    pts = { outer: [], hole: [], curve: [] };
-    fit = null; selected = 0;
+    pts = emptyPoints();
+    currentSegment = 0;
+    fit = coarse = null; selected = 0;
     matrix = inverse = null;
-    $("candidates").innerHTML = ""; $("fitInfo").textContent = ""; $("rectifyInfo").textContent = "";
-    $("savePreset").classList.add("hidden");
+    $("showRect").checked = false; $("showRect").disabled = true;
+    for (const id of ["candidates", "coarseResult"]) $(id).innerHTML = "";
+    $("fitInfo").textContent = ""; $("rectifyInfo").textContent = "";
+    $("savePreset").classList.add("hidden"); $("nextStage").classList.add("hidden");
     $("calibWork").classList.toggle("hidden", !entry);
     if (!entry) return renderSteps();
+    applyStageVisibility();
     if (entry.editor) {
-      pts = { outer: entry.editor.outer || [], hole: entry.editor.hole || [], curve: entry.editor.curve || [] };
+      const e = entry.editor;
+      pts = { outer: e.outer || [], hole: e.hole || [], bands: e.bands || [], curve: e.curve || [],
+              segments: e.segments?.length ? e.segments : [[]] };
+      currentSegment = pts.segments.length - 1;
     }
     if (entry.photo) {
       photo = await loadImage(fileUrl(entry.photo));
@@ -625,7 +735,8 @@ const Calib = (() => {
       if (m) setMatrix(m);
       if (entry.rectify) showRectifyInfo(entry.rectify);
     }
-    if (entry.fit) showFit(entry.fit);
+    if (entry.fit && stage !== "coarse") showFit(entry.fit);
+    if (entry.coarse && stage === "coarse") showCoarse(entry.coarse);
     view.fitted = false;
     resize();
     counts();
@@ -661,12 +772,45 @@ const Calib = (() => {
     if (!result.succeeded) throw new Error(result.message || "Rectification failed.");
     setMatrix(result.discToSourceMatrix9);
     $("showRect").checked = true;
-    document.querySelector("input[name=calibMode][value=curve]").checked = true;
+    document.querySelector(`input[name=calibMode][value=${stageMode()}]`).checked = true;
     view.fitted = false;
     resize();
     changed();
   }
 
+  // ---------------- coarse stage
+  const radii = (p) => `${p.innerRadiusMm.toFixed(6)} / ${p.outerRadiusMm.toFixed(6)} mm`;
+
+  function showCoarse(result) {
+    coarse = result;
+    const band = result.bandEstimate;
+    const marks = result.angleMarks || {};
+    const markText = marks.corrected
+      ? `<span class="good">Angle marks read</span> (${marks.stationCount} stations, ${Number(marks.coverageDegrees).toFixed(0)}° coverage): <b>${radii(marks.corrected)}</b>`
+      : `<span class="warn">Angle marks not used</span>: ${esc(marks.reason || ({ InsufficientEvidence: "the stripes were too weak to read — try the same disc with different lighting", ConflictingStations: "the readings disagreed — try different lighting or re-mark the edges" }[marks.status] || marks.status))}`;
+    $("coarseResult").innerHTML = `<div class="sub">
+      ${band ? `<div>Band-edge estimate: ${radii(band.parameters)} · <span class="${result.bandEstimateAccepted ? "good" : "bad"}">mean ${band.rmsErrorMm.toFixed(3)} · max ${band.maxErrorMm.toFixed(3)} mm</span></div>` : ""}
+      <div>${markText}</div>
+      ${(result.warnings || []).map((w) => `<div class="warn">${esc(w)}</div>`).join("")}
+      ${result.next ? `<div>Next target: <b>${radii(result.next)}</b> (${result.nextSource === "angleMarks" ? "angle-corrected" : "band edges only — less precise"})</div>` : '<div class="bad">No usable estimate. Check that each click sits on a band edge, then try again.</div>'}
+    </div>`;
+    offerNext(result.next, result.next ? "Burn a new disc with these radii. Boundary is the usual next step; repeat Coarse if the angle marks could not be read." : "");
+    renderSteps();
+  }
+
+  async function runCoarse() {
+    await flushSave();
+    $("coarseResult").innerHTML = '<p class="muted">Estimating… reading the angle marks can take a minute on a Pi.</p>';
+    $("coarseBtn").disabled = true;
+    try {
+      showCoarse(await api("POST", `calib/${session.name}/coarse`, { edges: pts.bands, discToSourceMatrix9: matrix }));
+    } catch (error) {
+      $("coarseResult").innerHTML = "";
+      throw error;
+    } finally { counts(); }
+  }
+
+  // ---------------- boundary + fine stages
   function showFit(result) {
     fit = result;
     selected = Math.max(0, (result.candidates || []).findIndex((c) => c.best));
@@ -676,24 +820,58 @@ const Calib = (() => {
     $("candidates").innerHTML = warnings + (result.candidates || []).map((c, i) => {
       const p = c.parameters;
       return `<div class="cand${i === selected ? " sel" : ""}" data-cand="${i}">
-        <b>#${i + 1}${c.best ? " (best)" : ""}</b>
+        <b>#${i + 1}${c.best ? " (best)" : c.comparisonOnly ? " (comparison only)" : ""}</b>
         <span class="${c.residualAccepted ? "good" : "bad"}">mean ${c.rmsErrorMm.toFixed(3)} mm · max ${c.maxErrorMm.toFixed(3)} mm</span>
-        <span>${p.innerRadiusMm.toFixed(4)}–${p.outerRadiusMm.toFixed(4)} mm</span>
+        <span>${p.innerRadiusMm.toFixed(6)}–${p.outerRadiusMm.toFixed(6)} mm</span>
         <span class="muted">c1 ${p.pitchLinear.toExponential(2)} · c2 ${p.pitchQuadratic.toExponential(2)} · c3 ${p.pitchCubic.toExponential(2)}</span>
         ${c.outlierIndices.length ? `<span class="warn">${c.outlierIndices.length} off-curve points</span>` : ""}</div>`;
     }).join("");
-    $("savePreset").classList.toggle("hidden", !(result.candidates || []).length);
+    const candidate = result.candidates?.[selected];
+    $("savePreset").classList.toggle("hidden", !candidate || stage !== "fine");
+    offerNext(candidate && !candidate.comparisonOnly ? candidate.parameters : null,
+      stage === "boundary"
+        ? "Check the orange prediction follows the visible boundary, then burn a Fine target with these radii."
+        : "To refine further, burn another Fine target with these values.");
     draw();
     renderSteps();
   }
 
   async function runFit() {
+    await flushSave();
     $("fitInfo").textContent = "Fitting… (can take a minute on a Pi)";
     $("fitBtn").disabled = true;
     try {
-      const result = await api("POST", `calib/${session.name}/fit`, { points: sortedCurve(), fitPitch: $("fitPitch").checked });
-      showFit(result);
+      const body = stage === "boundary" ? { segments: segmentsForFit() } : { points: sortedCurve(), fitPitch: $("fitPitch").checked };
+      showFit(await api("POST", `calib/${session.name}/fit`, body));
     } finally { counts(); }
+  }
+
+  function offerNext(params, text) {
+    nextParams = params;
+    $("nextStage").classList.toggle("hidden", !params);
+    $("nextStageText").textContent = text;
+  }
+  let nextParams = null;
+
+  function startNext(nextStage) {
+    if (!nextParams || !session) return;
+    const p = nextParams;
+    const geometry = {
+      totalSectors: p.totalSectors, usableSectors: p.usableSectors ?? p.totalSectors,
+      innerRadiusMm: p.innerRadiusMm, outerRadiusMm: p.outerRadiusMm, channelBitLengthNm: p.channelBitNm,
+      pitchLinear: p.pitchLinear, pitchQuadratic: p.pitchQuadratic, pitchCubic: p.pitchCubic,
+    };
+    setGeometry($("calibGeometry"), geometry);
+    $("calibStage").value = nextStage;
+    const base = session.name.replace(/-(coarse|boundary|fine)(-\d+)?$/, "");
+    let name = `${base}-${nextStage}`, n = 2;
+    while (S.calibs.some((c) => c.name === name)) name = `${base}-${nextStage}-${n++}`;
+    $("calibName").value = name;
+    $("calibMediaId").value = session.state?.mediaId || $("calibMediaId").value;
+    $("calibNew").dataset.previous = session.name;
+    $("calibNew").classList.remove("hidden");
+    $("calibNew").scrollIntoView({ behavior: "smooth", block: "start" });
+    toast("Starting values filled in. Check them, then Generate target ISO.");
   }
 
   async function savePreset() {
@@ -718,25 +896,58 @@ const Calib = (() => {
 
   function renderSteps() {
     const s = session;
+    if (!s) { $("calibSteps").innerHTML = ""; return; }
+    const measure = {
+      coarse: ["Click the six band edges along one radius, then Estimate radii", !!coarse],
+      boundary: ["Trace the light/dark boundary (one or more segments), then Reverse-infer", !!fit],
+      fine: ["Click ≥12 points along one crosshair arm, then Reverse-infer", !!fit],
+    }[stage];
+    const finish = {
+      coarse: "Use the result for the next disc (usually the Boundary stage)",
+      boundary: "Check the prediction, then use the result for a Fine-stage disc",
+      fine: "Check the prediction follows the arm; save as preset",
+    }[stage];
     const items = [
-      ["Generate the target ISO", !!s?.hasTarget],
-      ["Burn it at your chosen speed (Burn tab)", !!s?.photo || !!photo],
+      [`${STAGE_LABEL[stage]} stage: generate the target ISO`, !!s.hasTarget],
+      ["Burn it at your chosen speed (Burn tab)", !!s.photo || !!photo],
       ["Photograph the data side and upload the photo", !!photo],
       ["Mark ≥5 outer-edge and ≥5 hole points, then Rectify", !!matrix],
-      ["Click ≥12 points along one crosshair arm, then Reverse-infer", !!fit],
-      ["Check the orange prediction follows the cyan points; save as preset", false],
+      measure,
+      [finish, false],
     ];
-    $("calibSteps").innerHTML = s ? items.map(([t, ok]) => `<li class="${ok ? "done" : ""}">${ok ? "✓ " : ""}${t}</li>`).join("") : "";
+    $("calibSteps").innerHTML = items.map(([t, ok]) => `<li class="${ok ? "done" : ""}">${ok ? "✓ " : ""}${t}</li>`).join("");
   }
 
   function refreshList() {
     const select = $("calibSelect");
     const current = session?.name || select.value;
-    select.innerHTML = option("", "—") + S.calibs.map((c) => option(c.name, c.name + (c.hasTarget ? "" : " (target pending)"), c.name === current)).join("");
+    select.innerHTML = option("", "—") + S.calibs.map((c) => option(c.name,
+      `${c.name} · ${STAGE_LABEL[c.state?.stage || "fine"]}${c.hasTarget ? "" : " (target pending)"}`, c.name === current)).join("");
     if (session) {
       const updated = S.calibs.find((c) => c.name === session.name);
       if (updated) { session.hasTarget = updated.hasTarget; session.state = updated.state; renderSteps(); }
     }
+  }
+
+  function undo() {
+    const m = mode();
+    if (m === "boundary") {
+      const segment = pts.segments[currentSegment];
+      if (segment.length) segment.pop();
+      else if (pts.segments.length > 1) { pts.segments.splice(currentSegment, 1); currentSegment = pts.segments.length - 1; }
+      return changed();
+    }
+    if (!pts[m].length) return;
+    pts[m].pop();
+    changed({ invalidateRect: !mmModes.has(m) });
+  }
+
+  function clearMode() {
+    const m = mode();
+    const n = m === "boundary" ? boundaryCount() : pts[m].length;
+    if (n && !confirm(`Remove all ${n} ${m} points?`)) return;
+    if (m === "boundary") { pts.segments = [[]]; currentSegment = 0; } else pts[m] = [];
+    changed({ invalidateRect: !mmModes.has(m) });
   }
 
   canvas.addEventListener("pointerdown", onPointerDown);
@@ -749,17 +960,12 @@ const Calib = (() => {
   for (const radio of document.querySelectorAll("input[name=calibMode]")) radio.addEventListener("change", () => { counts(); draw(); });
   $("showRect").addEventListener("change", () => { view.fitted = false; fitView(); });
   $("zoomFit").addEventListener("click", () => fitView());
-  $("undoPt").addEventListener("click", () => {
-    const m = mode();
-    if (!pts[m].length) return;
-    pts[m].pop();
-    changed({ invalidateRect: m !== "curve" });
-  });
-  $("clearPts").addEventListener("click", () => {
-    const m = mode();
-    if (pts[m].length && !confirm(`Remove all ${pts[m].length} ${m} points?`)) return;
-    pts[m] = [];
-    changed({ invalidateRect: m !== "curve" });
+  $("undoPt").addEventListener("click", undo);
+  $("clearPts").addEventListener("click", clearMode);
+  $("newSegment").addEventListener("click", () => {
+    document.querySelector("input[name=calibMode][value=boundary]").checked = true;
+    if (pts.segments[currentSegment].length) { pts.segments.push([]); currentSegment = pts.segments.length - 1; }
+    changed();
   });
   $("candidates").addEventListener("click", (event) => {
     const el = event.target.closest("[data-cand]");
@@ -767,26 +973,32 @@ const Calib = (() => {
     selected = Number(el.dataset.cand);
     showFit(fit);
   });
+  $("nextBoundary").addEventListener("click", () => startNext("boundary"));
+  $("nextFine").addEventListener("click", () => startNext("fine"));
+  $("nextCoarse").addEventListener("click", () => startNext("coarse"));
 
   return {
-    open, uploadPhoto, rectify, runFit, savePreset, refreshList, resize,
+    open, uploadPhoto, rectify, runFit, runCoarse, savePreset, refreshList, resize,
     get session() { return session; },
   };
 })();
 
 async function createCalibration() {
   const name = safeName($("calibName").value);
-  if (!$("calibName").value) throw new Error("Give the session a name, e.g. imation-ritek-g05.");
+  if (!$("calibName").value) throw new Error("Give the session a name, e.g. imation-optodisc-coarse.");
+  const stage = $("calibStage").value;
   const job = await api("POST", "jobs", {
-    type: "calib-target", name, mediaId: $("calibMediaId").value, ...readGeometry($("calibGeometry")),
+    type: "calib-target", name, stage, mediaId: $("calibMediaId").value,
+    previous: $("calibNew").dataset.previous || "", ...readGeometry($("calibGeometry")),
   });
+  delete $("calibNew").dataset.previous;
   $("calibNew").classList.add("hidden");
   S.selectedJob = job.id;
   whenJobDone(job, async (done) => {
     await refreshFiles();
     if (done.status === "done") {
       $("burnIso").value = done.result.iso;
-      toast("Target ready. Burn it on the Burn tab, then photograph it.");
+      toast(`${STAGE_LABEL[stage]} target ready. Burn it on the Burn tab, then photograph it.`);
     }
   });
   await refreshFiles();
@@ -820,6 +1032,7 @@ function wire() {
   }));
   $("rectifyBtn").addEventListener("click", guard(() => Calib.rectify()));
   $("fitBtn").addEventListener("click", guard(() => Calib.runFit()));
+  $("coarseBtn").addEventListener("click", guard(() => Calib.runCoarse()));
   $("presetSaveBtn").addEventListener("click", guard(() => Calib.savePreset()));
   $("isoUpload").addEventListener("change", guard(async () => {
     const file = $("isoUpload").files[0];

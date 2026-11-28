@@ -117,6 +117,67 @@ class ApiError(Exception):
         self.status = status
 
 
+# --------------------------------------------------------------------------- engine messages
+
+_EXACT: dict[str, str] = {}
+_TEMPLATES: list[tuple[re.Pattern, str]] = []
+_PLACEHOLDER = re.compile(r"\{(\d+)(?::[^}]*)?\}")
+
+
+def load_translations() -> None:
+    """zh-CN -> en from the desktop app's localization catalogs (exact and {0}-templated)."""
+    folder = CFG.repo / "src" / "DiscImageStudio.App" / "Localization" / "Catalogs"
+    for path in sorted(folder.glob("*.json")):
+        try:
+            catalog = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for entry in catalog.values():
+            if not isinstance(entry, dict):
+                continue
+            zh, en = entry.get("zh-CN"), entry.get("en")
+            if not isinstance(zh, str) or not isinstance(en, str) or not zh or zh == en:
+                continue
+            if _PLACEHOLDER.search(zh):
+                parts = _PLACEHOLDER.split(zh)
+                # split() alternates literal text and placeholder numbers.
+                pattern = "".join(re.escape(part) if i % 2 == 0 else f"(?P<p{part}>.+?)"
+                                  for i, part in enumerate(parts))
+                try:
+                    _TEMPLATES.append((re.compile("^" + pattern + "$", re.S), en))
+                except re.error:
+                    continue
+            else:
+                _EXACT.setdefault(zh, en)
+
+
+def translate(text: str) -> str:
+    """English for an engine message when the catalogs know it; otherwise unchanged."""
+    if not text or text.isascii():
+        return text
+    if text in _EXACT:
+        return _EXACT[text]
+    for pattern, english in _TEMPLATES:
+        match = pattern.match(text)
+        if match:
+            values = match.groupdict()
+            return _PLACEHOLDER.sub(lambda m: values.get("p" + m.group(1), m.group(0)), english)
+    # Messages joined from several sentences: translate each line separately.
+    if "\n" in text:
+        return "\n".join(translate(line) for line in text.split("\n"))
+    return text
+
+
+def translate_result(result: dict) -> dict:
+    for key in ("warnings",):
+        if isinstance(result.get(key), list):
+            result[key] = [translate(str(item)) for item in result[key]]
+    for key in ("message", "cliOutput"):
+        if isinstance(result.get(key), str):
+            result[key] = "\n".join(translate(line) for line in result[key].split("\n"))
+    return result
+
+
 # --------------------------------------------------------------------------- presets
 
 def builtin_presets() -> list[dict]:
@@ -451,8 +512,14 @@ def calib_dir(name: str) -> Path:
     return inside(CFG.dir("calib"), safe_name(name, "calibration name"))
 
 
+STAGES = {"coarse": "Coarse (wide bands)", "boundary": "Boundary (wavy edge)", "fine": "Fine (crosshair)"}
+
+
 def make_calib_target_job(body: dict) -> Job:
     name = safe_name(body.get("name"), "calibration name")
+    stage = body.get("stage", "fine")
+    if stage not in STAGES:
+        raise ApiError(400, "stage must be coarse, boundary or fine.")
     folder = calib_dir(name)
     if folder.exists():
         raise ApiError(409, f"Calibration '{name}' already exists.")
@@ -462,11 +529,12 @@ def make_calib_target_job(body: dict) -> Job:
         "innerRadiusMm": g["innerRadiusMm"], "outerRadiusMm": g["outerRadiusMm"],
         "totalSectors": g["totalSectors"], "usableSectors": g["usableSectors"],
         "channelBitNm": g["channelBitLengthNm"], "pitchLinear": g["pitchLinear"],
-        "pitchQuadratic": g["pitchQuadratic"], "pitchCubic": g["pitchCubic"],
+        "pitchQuadratic": g["pitchQuadratic"], "pitchCubic": g["pitchCubic"], "artwork": stage,
     }
     (folder / "target.request.json").write_text(json.dumps(request, indent=2))
     (folder / "state.json").write_text(json.dumps({
-        "name": name, "created": time.time(), "startGeometry": g,
+        "name": name, "stage": stage, "created": time.time(), "startGeometry": g,
+        "previous": body.get("previous", ""),
         "mediaId": body.get("mediaId", ""), "notes": body.get("notes", "")}, indent=2))
     command = [CFG.cli, "calib-target", "--input", str(folder / "target.request.json"),
                "--iso-output", str(folder / "target.iso"), "--output", str(folder / "target.result.json")]
@@ -474,7 +542,7 @@ def make_calib_target_job(body: dict) -> Job:
     def done(job: Job):
         job.result = {"iso": f"calib/{name}/target.iso"}
 
-    return Job("calib-target", f"Calibration target '{name}'", [("Generate target", command)],
+    return Job("calib-target", f"{STAGES[stage]} target '{name}'", [("Generate target", command)],
                on_done=done, meta={"name": name})
 
 
@@ -489,9 +557,10 @@ def run_cli_json(args: list[str], result_path: Path, timeout: int = 600) -> dict
         except ValueError:
             result = {}
     if completed.returncode not in (0, 2) or not result:
-        raise ApiError(500, output or f"CLI failed with exit code {completed.returncode}")
+        message = "\n".join(translate(line.removeprefix("error: ")) for line in output.splitlines())
+        raise ApiError(500, message or f"CLI failed with exit code {completed.returncode}")
     result["cliOutput"] = output
-    return result
+    return translate_result(result)
 
 
 def points_list(value, what: str, limit: int = 20000) -> list[list[float]]:
@@ -524,12 +593,42 @@ def calib_fit(name: str, body: dict) -> dict:
     record = folder / "target.calibration.json"
     if not record.exists():
         raise ApiError(409, "Generate the calibration target first.")
-    request = {"points": points_list(body.get("points"), "points"),
-               "fitPitch": bool(body.get("fitPitch", True)), "autoRange": True}
+    if body.get("segments") is not None:
+        segments = body.get("segments")
+        if not isinstance(segments, list) or len(segments) > 64:
+            raise ApiError(400, "segments must be a list of at most 64 point lists.")
+        request = {"segments": [points_list(seg, "segment", 4000) for seg in segments]}
+        if sum(len(seg) for seg in request["segments"]) > 4000:
+            raise ApiError(400, "Boundary tracing is limited to 4000 points in total.")
+    else:
+        request = {"points": points_list(body.get("points"), "points"),
+                   "fitPitch": bool(body.get("fitPitch", True)), "autoRange": True}
     (folder / "fit.request.json").write_text(json.dumps(request))
     result_path = folder / "fit.result.json"
     result_path.unlink(missing_ok=True)
     return run_cli_json(["calib-fit", "--session", str(record), "--input", str(folder / "fit.request.json"),
+                         "--output", str(result_path)], result_path, timeout=900)
+
+
+def calib_coarse(name: str, body: dict) -> dict:
+    folder = calib_dir(name)
+    record = folder / "target.calibration.json"
+    if not record.exists():
+        raise ApiError(409, "Generate the calibration target first.")
+    photo = next((p.name for p in folder.glob("photo.*")), None)
+    if photo is None:
+        raise ApiError(409, "Upload a photo first.")
+    matrix = body.get("discToSourceMatrix9")
+    if not isinstance(matrix, list) or len(matrix) != 9:
+        raise ApiError(400, "Rectify the photo first.")
+    request = {"photo": photo, "discToSourceMatrix9": [num(v, "matrix") for v in matrix],
+               "edges": points_list(body.get("edges"), "edges", 6), "physicalRadiusMm": 60}
+    if len(request["edges"]) != 6:
+        raise ApiError(400, "Mark all six band edges first.")
+    (folder / "coarse.request.json").write_text(json.dumps(request))
+    result_path = folder / "coarse.result.json"
+    result_path.unlink(missing_ok=True)
+    return run_cli_json(["calib-coarse", "--session", str(record), "--input", str(folder / "coarse.request.json"),
                          "--output", str(result_path)], result_path, timeout=900)
 
 
@@ -547,7 +646,9 @@ def calib_list() -> list[dict]:
             "photo": f"calib/{folder.name}/{photo}" if photo else None,
             "editor": read_json(folder / "editor.json"),
             "rectify": read_json(folder / "rectify.result.json"),
-            "fit": read_json(folder / "fit.result.json"),
+            "fit": translate_result(read_json(folder / "fit.result.json") or {}) or None,
+            "coarse": translate_result(read_json(folder / "coarse.result.json") or {}) or None,
+            "target": read_json(folder / "target.result.json"),
         })
     return items
 
@@ -814,7 +915,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         raise ApiError(400, "Photo must be JPEG or PNG.")
                     for old in folder.glob("photo.*"):
                         old.unlink()
-                    for stale in ("rectify.result.json", "fit.result.json", "editor.json"):
+                    for stale in ("rectify.result.json", "fit.result.json", "coarse.result.json", "editor.json"):
                         (folder / stale).unlink(missing_ok=True)
                     self._receive_file(folder / f"photo{ext}", MAX_IMAGE_BYTES)
                     return self._json({"photo": f"calib/{name}/photo{ext}"})
@@ -826,6 +927,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self._json(calib_rectify(name, self._body_json()))
                 if action == "fit":
                     return self._json(calib_fit(name, self._body_json()))
+                if action == "coarse":
+                    return self._json(calib_coarse(name, self._body_json()))
         raise ApiError(404, "Unknown API route.")
 
 
@@ -849,6 +952,8 @@ def main(argv=None):
     global CFG, JOBS
     CFG = Config(args)
     JOBS = JobManager()
+    load_translations()
+    print(f"Loaded {len(_EXACT)} + {len(_TEMPLATES)} engine message translations")
     if not os.access(CFG.cli, os.X_OK):
         print(f"warning: CLI not found or not executable at {CFG.cli}", file=sys.stderr)
     server = Server((CFG.host, CFG.port), Handler)
