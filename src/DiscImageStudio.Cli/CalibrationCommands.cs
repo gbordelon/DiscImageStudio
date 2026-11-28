@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Numerics;
 using System.Text.Json;
+using DiscImageStudio.Cd;
 using DiscImageStudio.Core.Calibration;
 using DiscImageStudio.Dvd;
 using DiscImageStudio.ImageIO;
@@ -16,7 +17,7 @@ namespace DiscImageStudio.Cli;
 ///   calib-rectify : photo outer-edge / centre-hole pixels to a disc-mm homography
 ///   calib-coarse  : six band edges on one ray to radii, refined by the angle marks
 ///   calib-fit     : rectified curve points or boundary segments (mm, Y down) to fitted parameters
-/// Only DVD is wired up here; CD and Blu-ray stay in the desktop application.
+/// DVD and CD are wired up here; Blu-ray stays in the desktop application.
 /// </summary>
 internal static class CalibrationCommands
 {
@@ -26,10 +27,10 @@ internal static class CalibrationCommands
 
     internal static readonly (string Name, string Description)[] Commands =
     [
-        ("calib-target", "Write a DVD calibration target ISO (coarse, boundary or fine) and its record"),
+        ("calib-target", "Write a DVD (.iso) or CD (.raw) calibration target and its record"),
         ("calib-rectify", "Fit the photo homography from outer-edge and centre-hole pixel points"),
-        ("calib-coarse", "Estimate DVD radii from six wide-band edges and the angle marks"),
-        ("calib-fit", "Fit DVD radii and cubic pitch from a crosshair arm or boundary segments"),
+        ("calib-coarse", "Estimate radii from six wide-band edges and the angle marks"),
+        ("calib-fit", "Fit radii and cubic pitch from a crosshair arm or boundary segments"),
     ];
 
     internal static bool Handles(string command) =>
@@ -49,8 +50,9 @@ internal static class CalibrationCommands
         };
     }
 
-    // --input request.json --iso-output target.iso
-    // { innerRadiusMm, outerRadiusMm, totalSectors, usableSectors?, channelBitNm?,
+    // --input request.json --iso-output target.iso (DVD) | target.raw (CD audio, big-endian)
+    // { kind?: "dvd" | "cd", innerRadiusMm, outerRadiusMm, totalSectors, usableSectors?,
+    //   channelBitNm? (DVD), velocityMmPerSecond? (CD, default 1200),
     //   pitchLinear?, pitchQuadratic?, pitchCubic?, artwork?: "fine" | "boundary" | "coarse" }
     private static int Target(Dictionary<string, string> options)
     {
@@ -61,15 +63,21 @@ internal static class CalibrationCommands
         if (File.Exists(isoPath) || File.Exists(recordPath))
             throw new IOException($"Refusing to overwrite an existing calibration output: {isoPath}");
 
+        bool cd = root.TryGetProperty("kind", out JsonElement kindName) && kindName.ValueKind == JsonValueKind.String
+            && kindName.GetString()!.Equals("cd", StringComparison.OrdinalIgnoreCase);
+        string extension = Path.GetExtension(isoPath).ToLowerInvariant();
+        if (cd ? extension != ".raw" : extension != ".iso")
+            throw new ArgumentException(cd ? "CD targets are written as .raw audio." : "DVD targets are written as .iso.");
         long totalSectors = root.GetProperty("totalSectors").GetInt64();
         long? usableSectors = root.TryGetProperty("usableSectors", out JsonElement usable)
             && usable.ValueKind == JsonValueKind.Number ? usable.GetInt64() : null;
         CalibrationParameters parameters = new(
-            CalibrationDiscKind.Dvd,
+            cd ? CalibrationDiscKind.Cd : CalibrationDiscKind.Dvd,
             root.GetProperty("innerRadiusMm").GetDouble(),
             root.GetProperty("outerRadiusMm").GetDouble(),
             totalSectors,
-            OptionalDouble(root, "channelBitNm", DvdStreamingOptions.StandardChannelBitLengthNm),
+            cd ? OptionalDouble(root, "velocityMmPerSecond", CdDiscParameters.StandardLinearVelocityMmPerSecond)
+                : OptionalDouble(root, "channelBitNm", DvdStreamingOptions.StandardChannelBitLengthNm),
             OptionalDouble(root, "pitchLinear", 0),
             OptionalDouble(root, "pitchQuadratic", 0),
             OptionalDouble(root, "pitchCubic", 0),
@@ -89,29 +97,38 @@ internal static class CalibrationCommands
             throw new ArgumentException("These disc parameters do not support the coarse angle-band target.");
 
         CalibrationTarget target = CalibrationTarget.Create(parameters, artwork: artwork);
-        DvdStreamingOptions dvd = new(
-            checked((uint)parameters.Sectors),
-            parameters.InnerRadiusMm,
-            parameters.OuterRadiusMm,
-            parameters.LinearDensity,
-            0,
-            PitchLinear: parameters.PitchLinear,
-            PitchQuadratic: parameters.PitchQuadratic,
-            PitchCubic: parameters.PitchCubic,
-            ReadCompatibility: parameters.DvdReadCompatibility,
-            UsableSectors: parameters.UsableSectors is { } value ? checked((uint)value) : null,
-            ReadCompatibilityMode: target.EffectiveDvdReadCompatibilityMode);
 
         string? directory = Path.GetDirectoryName(isoPath);
         if (directory is not null) Directory.CreateDirectory(directory);
         try
         {
-            DvdImageGenerator.GenerateCalibration(target, isoPath, dvd);
+            if (cd)
+            {
+                // CD-DA with the standard delay interleave; .raw is big-endian, which is what
+                // cdrecord/wodim/cdrskin -audio expect without -swab.
+                CdTrackGenerator.GeneratePattern(target, isoPath, interleave: true);
+            }
+            else
+            {
+                DvdStreamingOptions dvd = new(
+                    checked((uint)parameters.Sectors),
+                    parameters.InnerRadiusMm,
+                    parameters.OuterRadiusMm,
+                    parameters.LinearDensity,
+                    0,
+                    PitchLinear: parameters.PitchLinear,
+                    PitchQuadratic: parameters.PitchQuadratic,
+                    PitchCubic: parameters.PitchCubic,
+                    ReadCompatibility: parameters.DvdReadCompatibility,
+                    UsableSectors: parameters.UsableSectors is { } value ? checked((uint)value) : null,
+                    ReadCompatibilityMode: target.EffectiveDvdReadCompatibilityMode);
+                DvdImageGenerator.GenerateCalibration(target, isoPath, dvd);
+            }
             // Same initial search settings the desktop workspace uses for each stage.
             CalibrationFitOptions fitOptions = artwork == CalibrationArtwork.WavyBoundary
                 ? new CalibrationFitOptions(RadiusRangeMm: 0.01, AutoRange: false)
                 : new CalibrationFitOptions(RadiusRangeMm: 0.02);
-            CalibrationSession session = new(target, [], fitOptions);
+            CalibrationSession session = new(target, [], fitOptions, CdInterleave: true);
             CalibrationSessionJson.Save(recordPath, session);
         }
         catch
@@ -176,8 +193,8 @@ internal static class CalibrationCommands
     {
         CalibrationSession session = CalibrationSessionJson.Load(Require(options, "session"));
         CalibrationTarget target = session.Target;
-        if (target.Parameters.Kind != CalibrationDiscKind.Dvd)
-            throw new ArgumentException("calib-fit currently supports DVD calibration records only.");
+        if (target.Parameters.Kind == CalibrationDiscKind.BluRay)
+            throw new ArgumentException("calib-fit supports DVD and CD calibration records; use the desktop app for Blu-ray.");
         if (!target.HasCrossArms && !target.HasBoundaryPattern)
             throw new ArgumentException("This record has no crosshair or boundary to trace; use calib-coarse for band targets.");
 
@@ -498,11 +515,15 @@ internal static class CalibrationCommands
     private static void WriteParameters(Utf8JsonWriter writer, string name, CalibrationParameters parameters)
     {
         writer.WriteStartObject(name);
+        writer.WriteString("kind", parameters.Kind.ToString().ToLowerInvariant());
         writer.WriteNumber("innerRadiusMm", parameters.InnerRadiusMm);
         writer.WriteNumber("outerRadiusMm", parameters.OuterRadiusMm);
         writer.WriteNumber("totalSectors", parameters.Sectors);
         if (parameters.UsableSectors is { } usable) writer.WriteNumber("usableSectors", usable);
-        writer.WriteNumber("channelBitNm", parameters.LinearDensity);
+        // LinearDensity is the DVD channel-bit length (nm) or the CD scanning velocity (mm/s).
+        writer.WriteNumber("linearDensity", parameters.LinearDensity);
+        if (parameters.Kind == CalibrationDiscKind.Cd) writer.WriteNumber("velocityMmPerSecond", parameters.LinearDensity);
+        else writer.WriteNumber("channelBitNm", parameters.LinearDensity);
         writer.WriteNumber("pitchLinear", parameters.PitchLinear);
         writer.WriteNumber("pitchQuadratic", parameters.PitchQuadratic);
         writer.WriteNumber("pitchCubic", parameters.PitchCubic);

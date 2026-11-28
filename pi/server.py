@@ -188,7 +188,18 @@ def builtin_presets() -> list[dict]:
         return []
     presets = []
     for item in data.get("dvdPresets", []):
-        presets.append({**item, "builtIn": True})
+        presets.append({**item, "family": "dvd", "builtIn": True})
+    for item in data.get("cdPresets", []):
+        # Normalise the CD preset keys to the shape the UI and disc_geometry() use.
+        presets.append({
+            "id": item.get("id"), "displayName": item.get("displayName"), "description": item.get("description", ""),
+            "family": "cd", "builtIn": True,
+            "totalSectors": item.get("sectors"), "usableSectors": item.get("usableSectors", item.get("sectors")),
+            "innerRadiusMm": item.get("innerRadiusMm"), "outerRadiusMm": item.get("outerRadiusMm"),
+            "velocityMmPerSecond": item.get("linearVelocityMmPerSecond", 1200),
+            "pitchLinear": item.get("pitchLinear", 0), "pitchQuadratic": item.get("pitchQuadratic", 0),
+            "pitchCubic": item.get("pitchCubic", 0),
+        })
     return presets
 
 
@@ -198,32 +209,63 @@ def user_presets_path() -> Path:
 
 def user_presets() -> list[dict]:
     try:
-        return json.loads(user_presets_path().read_text(encoding="utf-8"))
+        presets = json.loads(user_presets_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
+    for preset in presets:
+        preset.setdefault("family", "dvd")
+    return presets
+
+
+def disc_family(body: dict) -> str:
+    family = (body.get("family") or "dvd").lower()
+    if family not in ("dvd", "cd"):
+        raise ApiError(400, "family must be dvd or cd.")
+    return family
 
 
 def disc_geometry(body: dict) -> dict:
-    """Validated DVD geometry from a request body (preset-shaped keys)."""
-    total = integer(body.get("totalSectors"), "totalSectors", 16, 2_500_000)
+    """Validated DVD or CD geometry from a request body (preset-shaped keys)."""
+    family = disc_family(body)
+    cd = family == "cd"
+    total = integer(body.get("totalSectors"), "totalSectors", 1000 if cd else 16, 400_000 if cd else 2_500_000)
     usable_raw = body.get("usableSectors")
     usable = integer(usable_raw, "usableSectors", 16, total) if usable_raw not in (None, "") else total
-    if usable % 16:
+    if not cd and usable % 16:
         raise ApiError(400, "usableSectors must be a multiple of 16 (one DVD ECC block).")
     inner = num(body.get("innerRadiusMm"), "innerRadiusMm", 20, 30)
     outer = num(body.get("outerRadiusMm"), "outerRadiusMm", 30, 60)
     if outer <= inner:
         raise ApiError(400, "outerRadiusMm must be larger than innerRadiusMm.")
-    return {
+    g = {
+        "family": family,
         "totalSectors": total,
         "usableSectors": usable,
         "innerRadiusMm": inner,
         "outerRadiusMm": outer,
-        "channelBitLengthNm": num(body.get("channelBitLengthNm", 133.3), "channelBitLengthNm", 120, 150),
         "pitchLinear": num(body.get("pitchLinear", 0), "pitchLinear", -0.5, 0.5),
         "pitchQuadratic": num(body.get("pitchQuadratic", 0), "pitchQuadratic", -0.5, 0.5),
         "pitchCubic": num(body.get("pitchCubic", 0), "pitchCubic", -0.5, 0.5),
     }
+    if cd:
+        g["velocityMmPerSecond"] = num(body.get("velocityMmPerSecond", 1200), "velocityMmPerSecond", 1000, 1500)
+    else:
+        g["channelBitLengthNm"] = num(body.get("channelBitLengthNm", 133.3), "channelBitLengthNm", 120, 150)
+    return g
+
+
+def cd_geometry_args(g: dict, measured: bool = False) -> list[str]:
+    """cd-generate / cd-preview-* geometry; measured=True adds the actual-* twin (no warp)."""
+    args = ["--r0", fmt(g["innerRadiusMm"]), "--r1", fmt(g["outerRadiusMm"]),
+            "--sectors", str(g["totalSectors"]), "--usable-sectors", str(g["usableSectors"]),
+            "--velocity", fmt(g["velocityMmPerSecond"]),
+            "--pitch-linear", fmt(g["pitchLinear"]), "--pitch-quadratic", fmt(g["pitchQuadratic"]),
+            "--pitch-cubic", fmt(g["pitchCubic"])]
+    if measured:
+        args += ["--actual-r0", fmt(g["innerRadiusMm"]), "--actual-r1", fmt(g["outerRadiusMm"]),
+                 "--actual-pitch-linear", fmt(g["pitchLinear"]), "--actual-pitch-quadratic", fmt(g["pitchQuadratic"]),
+                 "--actual-pitch-cubic", fmt(g["pitchCubic"])]
+    return args
 
 
 def geometry_args(g: dict, prefix: str = "") -> list[str]:
@@ -236,13 +278,16 @@ def geometry_args(g: dict, prefix: str = "") -> list[str]:
     ]
 
 
-def tone_args(body: dict) -> list[str]:
+def tone_args(body: dict, family: str = "dvd") -> list[str]:
     tone = body.get("tone") or {}
     dither = num(tone.get("dither", 0), "tone dither", 0, 1)
     brightness = num(tone.get("brightness", 0), "tone brightness", -64, 64)
-    if dither == 0 and brightness == 0:
+    levels = integer(tone.get("levels", 2), "tone levels", 2, 4)
+    if levels not in (2, 4) or (family == "dvd" and levels != 2):
+        raise ApiError(400, "Tone levels: 2 for DVD; 2 or 4 for CD.")
+    if dither == 0 and brightness == 0 and levels == 2:
         return []
-    return ["--tone-dither", fmt(dither), "--tone-levels", "2", "--tone-brightness", fmt(brightness)]
+    return ["--tone-dither", fmt(dither), "--tone-levels", str(levels), "--tone-brightness", fmt(brightness)]
 
 
 # --------------------------------------------------------------------------- jobs
@@ -394,58 +439,81 @@ JOBS: JobManager  # set in main()
 
 # --------------------------------------------------------------------------- job builders
 
+def output_name(body: dict) -> str:
+    out = safe_name(body.get("output"), "output name")
+    return re.sub(r"\.(iso|raw)$", "", out, flags=re.IGNORECASE)
+
+
+def hybrid_args(body: dict, cd: bool) -> list[str]:
+    data_dir = inside(CFG.dir("data"), safe_name(body.get("dataDir"), "data folder"))
+    if not data_dir.is_dir():
+        raise ApiError(404, "Data folder not found under <work>/data.")
+    position = body.get("filePosition", "inner")
+    if position not in ("inner", "outer"):
+        raise ApiError(400, "filePosition must be inner or outer.")
+    args = ["--data-dir", str(data_dir), "--file-position", position]
+    label = (body.get("volumeLabel") or "").strip()
+    if label:
+        if not re.fullmatch(r"[A-Za-z0-9_ ]{1,32}", label):
+            raise ApiError(400, "volumeLabel: letters, digits, space or _ (max 32).")
+        args += ["--volume-label", label.upper() if cd else label]
+    return args
+
+
 def make_generate_job(body: dict) -> Job:
     image = safe_name(body.get("image"), "image")
     image_path = inside(CFG.dir("uploads"), image)
     if not image_path.is_file():
         raise ApiError(404, f"Uploaded image not found: {image}")
-    out = safe_name(body.get("output"), "output name")
-    if out.lower().endswith(".iso"):
-        out = out[:-4]
-    iso = inside(CFG.dir("isos"), out + ".iso")
-    if iso.exists():
-        raise ApiError(409, f"{iso.name} already exists; delete it or pick another name.")
+    out = output_name(body)
     g = disc_geometry(body)
-    command = [CFG.cli, "solve", "--image", str(image_path), "--iso-output", str(iso),
-               "--total-sectors", str(g["totalSectors"]), "--channel-bit-nm", fmt(g["channelBitLengthNm"]),
-               "--fast-parallelism", "0", *geometry_args(g), *tone_args(body)]
-    if body.get("startAngleDeg") not in (None, "", 0):
-        command += ["--start-angle-deg", fmt(num(body["startAngleDeg"], "startAngleDeg", -360, 360))]
+    cd = g["family"] == "cd"
     mode = body.get("mode", "image")
-    if mode == "hybrid":
-        data_dir = inside(CFG.dir("data"), safe_name(body.get("dataDir"), "data folder"))
-        if not data_dir.is_dir():
-            raise ApiError(404, "Data folder not found under <work>/data.")
-        position = body.get("filePosition", "inner")
-        if position not in ("inner", "outer"):
-            raise ApiError(400, "filePosition must be inner or outer.")
-        command += ["--data-dir", str(data_dir), "--file-position", position]
-        label = (body.get("volumeLabel") or "").strip()
-        if label:
-            if not re.fullmatch(r"[A-Za-z0-9_ ]{1,32}", label):
-                raise ApiError(400, "volumeLabel: letters, digits, space or _ (max 32).")
-            command += ["--volume-label", label]
-    elif mode == "image":
-        # Without --fill-sectors the engine writes a single 16-sector ECC block.
-        command += ["--fill-sectors", str(g["usableSectors"])]
-    else:
+    if mode not in ("image", "hybrid"):
         raise ApiError(400, "mode must be image or hybrid.")
-
+    # CD picture-only discs are CD-DA audio (.raw, big-endian); CD with files is a Mode 1 ISO.
+    target = inside(CFG.dir("isos"), out + (".raw" if cd and mode == "image" else ".iso"))
+    for existing in (".iso", ".raw"):
+        if inside(CFG.dir("isos"), out + existing).exists():
+            raise ApiError(409, f"{out}{existing} already exists; delete it or pick another name.")
+    angle = num(body.get("startAngleDeg") or 0, "startAngleDeg", -360, 360)
     readback = inside(CFG.dir("previews"), out + ".readback.png")
-    steps = [("Generate ISO", command)]
+
+    if cd:
+        command = [CFG.cli, "cd-generate", "--input", str(image_path), "--output", str(target),
+                   *cd_geometry_args(g), "--interleave", "true", "--cue", "false", *tone_args(body, "cd")]
+        if angle:
+            command += ["--theta0", fmt(angle)]
+        if mode == "hybrid":
+            command += hybrid_args(body, cd=True)
+        preview = [CFG.cli, "cd-preview-track", "--track", str(target), "--output", str(readback),
+                   *cd_geometry_args(g)]
+    else:
+        command = [CFG.cli, "solve", "--image", str(image_path), "--iso-output", str(target),
+                   "--total-sectors", str(g["totalSectors"]), "--channel-bit-nm", fmt(g["channelBitLengthNm"]),
+                   "--fast-parallelism", "0", *geometry_args(g), *tone_args(body, "dvd")]
+        if angle:
+            command += ["--start-angle-deg", fmt(angle)]
+        if mode == "hybrid":
+            command += hybrid_args(body, cd=False)
+        else:
+            # Without --fill-sectors the engine writes a single 16-sector ECC block.
+            command += ["--fill-sectors", str(g["usableSectors"])]
+        preview = [CFG.cli, "simulate", "--iso", str(target), "--output", str(readback),
+                   "--channel-bit-nm", fmt(g["channelBitLengthNm"]), *geometry_args(g)]
+
+    steps = [("Generate CD image" if cd else "Generate ISO", command)]
     if body.get("readbackPreview", True):
-        steps.append(("Simulate read-back", [
-            CFG.cli, "simulate", "--iso", str(iso), "--output", str(readback),
-            "--channel-bit-nm", fmt(g["channelBitLengthNm"]), *geometry_args(g)]))
+        steps.append(("Simulate read-back", preview))
 
     def done(job: Job):
-        meta = {"image": image, "geometry": g, "mode": mode, "created": time.time(),
+        meta = {"family": g["family"], "image": image, "geometry": g, "mode": mode, "created": time.time(),
                 "presetId": body.get("presetId"), "tone": body.get("tone") or {}}
-        (iso.with_suffix(".iso.studio.json")).write_text(json.dumps(meta, indent=2))
-        job.result = {"iso": f"isos/{iso.name}",
+        target.with_name(target.name + ".studio.json").write_text(json.dumps(meta, indent=2))
+        job.result = {"iso": f"isos/{target.name}", "family": g["family"],
                       "readback": f"previews/{readback.name}" if readback.exists() else None}
 
-    return Job("generate", f"Generate {iso.name}", steps, on_done=done, meta={"output": iso.name})
+    return Job("generate", f"Generate {target.name}", steps, on_done=done, meta={"output": target.name})
 
 
 def make_projection_job(body: dict) -> Job:
@@ -455,10 +523,14 @@ def make_projection_job(body: dict) -> Job:
         raise ApiError(404, f"Uploaded image not found: {image}")
     g = disc_geometry(body)
     png = inside(CFG.dir("previews"), f"{Path(image).stem}.projection.{uuid.uuid4().hex[:6]}.png")
-    command = [CFG.cli, "calibrate", "--image", str(image_path), "--output", str(png),
-               "--total-sectors", str(g["totalSectors"]), "--fill-sectors", str(g["usableSectors"]),
-               "--channel-bit-nm", fmt(g["channelBitLengthNm"]),
-               *geometry_args(g, "generated-"), *geometry_args(g, "actual-"), *tone_args(body)]
+    if g["family"] == "cd":
+        command = [CFG.cli, "cd-preview-warp", "--input", str(image_path), "--output", str(png),
+                   *cd_geometry_args(g, measured=True), *tone_args(body, "cd")]
+    else:
+        command = [CFG.cli, "calibrate", "--image", str(image_path), "--output", str(png),
+                   "--total-sectors", str(g["totalSectors"]), "--fill-sectors", str(g["usableSectors"]),
+                   "--channel-bit-nm", fmt(g["channelBitLengthNm"]),
+                   *geometry_args(g, "generated-"), *geometry_args(g, "actual-"), *tone_args(body, "dvd")]
     # geometry_args("generated-") emits --generated-pitch-*, which the engine accepts.
 
     def done(job: Job):
@@ -467,24 +539,46 @@ def make_projection_job(body: dict) -> Job:
     return Job("preview", f"Projection preview of {image}", [("Render preview", command)], on_done=done)
 
 
-def make_burn_job(body: dict) -> Job:
-    rel = body.get("iso") or ""
+def image_family(path: Path) -> str:
+    """CD or DVD for a burnable image: .raw is CD audio; an ISO's family is in its sidecar."""
+    if path.suffix.lower() == ".raw":
+        return "cd"
+    meta = read_json(path.with_name(path.name + ".studio.json")) or {}
+    if meta.get("family") in ("cd", "dvd"):
+        return meta["family"]
+    state = read_json(path.with_name("state.json")) if path.name.startswith("target.") else None
+    return (state or {}).get("family", "dvd")
+
+
+def resolve_image(rel: str) -> Path:
     parts = rel.split("/")
     if len(parts) == 2 and parts[0] == "isos":
-        iso = inside(CFG.work, "isos", safe_name(parts[1], "iso"))
-    elif len(parts) == 3 and parts[0] == "calib" and parts[2] == "target.iso":
-        iso = inside(calib_dir(parts[1]), "target.iso")
+        path = inside(CFG.work, "isos", safe_name(parts[1], "image"))
+    elif len(parts) == 3 and parts[0] == "calib" and parts[2] in ("target.iso", "target.raw"):
+        path = inside(calib_dir(parts[1]), parts[2])
     else:
-        raise ApiError(400, "iso must be isos/<name>.iso or calib/<name>/target.iso")
-    if iso.suffix.lower() != ".iso" or not iso.is_file():
-        raise ApiError(404, "ISO not found.")
+        raise ApiError(400, "image must be isos/<name>.iso|.raw or calib/<name>/target.iso|.raw")
+    if path.suffix.lower() not in (".iso", ".raw") or not path.is_file():
+        raise ApiError(404, "Image not found.")
+    return path
+
+
+def make_burn_job(body: dict) -> Job:
+    rel = body.get("iso") or ""
+    image = resolve_image(rel)
+    family = image_family(image)
     device = burner.validate_device(body.get("device") or CFG.device)
-    speed = integer(body.get("speed", 4), "speed", 1, 24)
-    backend = body.get("backend") or CFG.backend
+    speed = integer(body.get("speed", 4), "speed", 1, 52)
+    backend = body.get("backend") or "auto"
+    if backend == "auto":
+        backend = CFG.backend if family == "dvd" else burner.default_backend("cd")
     dry_run = bool(body.get("dryRun"))
     if JOBS.busy_burning():
         raise ApiError(409, "Another burn is already queued or running.")
-    command = burner.burn_command(backend, device, str(iso), speed, dry_run=dry_run)
+    try:
+        command = burner.burn_command(backend, device, str(image), speed, dry_run=dry_run, family=family)
+    except ValueError as error:
+        raise ApiError(400, str(error)) from None
     record: dict = {}
 
     def precheck(job: Job) -> list[str]:
@@ -492,18 +586,18 @@ def make_burn_job(body: dict) -> Job:
         job.log.append(f"media: {info.media_type} | id {info.media_id} | {info.disc_status} | free {info.free_blocks}")
         record.update(media=info.to_dict())
         record["media"].pop("raw", None)
-        return burner.check_fit(info, str(iso))
+        return burner.check_fit(info, str(image), family)
 
     def done(job: Job):
-        record.update(iso=rel, speed=speed, backend=backend, dryRun=dry_run, finished=time.time(),
-                      sectors=burner.iso_sectors(str(iso)), notes=body.get("notes", ""))
+        record.update(iso=rel, family=family, speed=speed, backend=backend, dryRun=dry_run, finished=time.time(),
+                      sectors=burner.image_sectors(str(image), family), notes=body.get("notes", ""))
         with open(CFG.dir("logs") / "burns.jsonl", "a", encoding="utf-8") as log:
             log.write(json.dumps(record) + "\n")
         job.result = record
 
-    title = f"{'Test-burn' if dry_run else 'Burn'} {iso.name} at {speed}x"
+    title = f"{'Test-burn' if dry_run else 'Burn'} {image.name} ({family.upper()}) at {speed}x"
     return Job("burn", title, [("Burn", command)], precheck=precheck, on_done=done,
-               meta={"iso": rel, "speed": speed, "dryRun": dry_run})
+               meta={"iso": rel, "speed": speed, "dryRun": dry_run, "family": family})
 
 
 # --------------------------------------------------------------------------- calibration
@@ -524,23 +618,31 @@ def make_calib_target_job(body: dict) -> Job:
     if folder.exists():
         raise ApiError(409, f"Calibration '{name}' already exists.")
     g = disc_geometry(body)
+    cd = g["family"] == "cd"
+    if cd and stage == "coarse" and g["velocityMmPerSecond"] != 1200:
+        raise ApiError(400, "The CD coarse target needs the standard 1200 mm/s scanning velocity.")
     folder.mkdir(parents=True)
     request = {
-        "innerRadiusMm": g["innerRadiusMm"], "outerRadiusMm": g["outerRadiusMm"],
+        "kind": g["family"], "innerRadiusMm": g["innerRadiusMm"], "outerRadiusMm": g["outerRadiusMm"],
         "totalSectors": g["totalSectors"], "usableSectors": g["usableSectors"],
-        "channelBitNm": g["channelBitLengthNm"], "pitchLinear": g["pitchLinear"],
-        "pitchQuadratic": g["pitchQuadratic"], "pitchCubic": g["pitchCubic"], "artwork": stage,
+        "pitchLinear": g["pitchLinear"], "pitchQuadratic": g["pitchQuadratic"], "pitchCubic": g["pitchCubic"],
+        "artwork": stage,
     }
+    if cd:
+        request["velocityMmPerSecond"] = g["velocityMmPerSecond"]
+    else:
+        request["channelBitNm"] = g["channelBitLengthNm"]
+    target_name = "target.raw" if cd else "target.iso"
     (folder / "target.request.json").write_text(json.dumps(request, indent=2))
     (folder / "state.json").write_text(json.dumps({
-        "name": name, "stage": stage, "created": time.time(), "startGeometry": g,
+        "name": name, "stage": stage, "family": g["family"], "created": time.time(), "startGeometry": g,
         "previous": body.get("previous", ""),
         "mediaId": body.get("mediaId", ""), "notes": body.get("notes", "")}, indent=2))
     command = [CFG.cli, "calib-target", "--input", str(folder / "target.request.json"),
-               "--iso-output", str(folder / "target.iso"), "--output", str(folder / "target.result.json")]
+               "--iso-output", str(folder / target_name), "--output", str(folder / "target.result.json")]
 
     def done(job: Job):
-        job.result = {"iso": f"calib/{name}/target.iso"}
+        job.result = {"iso": f"calib/{name}/{target_name}", "family": g["family"]}
 
     return Job("calib-target", f"{STAGES[stage]} target '{name}'", [("Generate target", command)],
                on_done=done, meta={"name": name})
@@ -642,7 +744,10 @@ def calib_list() -> list[dict]:
         items.append({
             "name": folder.name,
             "state": state,
-            "hasTarget": (folder / "target.iso").exists() and (folder / "target.calibration.json").exists(),
+            "hasTarget": ((folder / "target.iso").exists() or (folder / "target.raw").exists())
+                         and (folder / "target.calibration.json").exists(),
+            "targetImage": next((f"calib/{folder.name}/{p.name}" for p in (folder / "target.iso", folder / "target.raw")
+                                 if p.exists()), None),
             "photo": f"calib/{folder.name}/{photo}" if photo else None,
             "editor": read_json(folder / "editor.json"),
             "rectify": read_json(folder / "rectify.result.json"),
@@ -673,7 +778,8 @@ def list_files() -> dict:
 
     return {
         "uploads": entries("uploads"),
-        "isos": entries("isos", "*.iso"),
+        "isos": [dict(item, family=image_family(CFG.work / item["path"]))
+                 for item in entries("isos", "*.iso") + entries("isos", "*.raw")],
         "previews": entries("previews", "*.png"),
         "data": [p.name for p in sorted(CFG.dir("data").iterdir()) if p.is_dir()],
         "freeBytes": shutil.disk_usage(CFG.work).free,
@@ -689,7 +795,8 @@ def delete_file(rel: str) -> None:
         raise ApiError(404, "File not found.")
     path.unlink()
     if parts[0] == "isos":
-        for extra in (path.with_name(path.name + ".json"), path.with_name(path.name + ".studio.json")):
+        for extra in (path.with_name(path.name + ".json"), path.with_name(path.name + ".studio.json"),
+                      path.with_suffix(".cue")):
             extra.unlink(missing_ok=True)
         stem = path.stem
         for preview in CFG.dir("previews").glob(f"{stem}.readback.png*"):
@@ -838,7 +945,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json({"builtIn": builtin_presets(), "user": user_presets()})
         if method == "POST" and head == "presets":
             body = self._body_json()
-            preset = {"id": safe_name(body.get("id"), "preset id"),
+            preset = {"id": safe_name(body.get("id"), "preset id"), "family": disc_family(body),
                       "displayName": str(body.get("displayName") or body.get("id"))[:80],
                       "description": str(body.get("description") or "")[:400],
                       "mediaId": str(body.get("mediaId") or "")[:80],
@@ -863,7 +970,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if kind == "image" and ext in IMAGE_EXT:
                 size = self._receive_file(inside(CFG.dir("uploads"), name), MAX_IMAGE_BYTES)
                 return self._json({"path": f"uploads/{name}", "name": name, "size": size})
-            if kind == "iso" and ext == ".iso":
+            if kind == "iso" and ext in (".iso", ".raw"):
                 target = inside(CFG.dir("isos"), name)
                 if target.exists():
                     raise ApiError(409, "An ISO with that name already exists.")
@@ -943,7 +1050,8 @@ def main(argv=None):
     parser.add_argument("--work", default="~/dis-work", help="work folder (use a USB SSD)")
     parser.add_argument("--repo", default=None, help="repo checkout, for built-in presets (default: parent of pi/)")
     parser.add_argument("--device", default="/dev/sr0")
-    parser.add_argument("--backend", choices=("growisofs", "cdrskin"), default="growisofs")
+    parser.add_argument("--backend", choices=("growisofs", "cdrskin"), default="growisofs",
+                        help="DVD writer (CDs always use cdrskin unless wodim is picked in the UI)")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--token", default=None, help="access token (default: generated and saved in <work>/token)")

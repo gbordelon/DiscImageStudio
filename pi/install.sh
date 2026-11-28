@@ -22,7 +22,7 @@ fi
 
 say "Installing system packages"
 sudo apt-get update
-sudo apt-get install -y dvd+rw-tools cdrskin eject python3 curl ca-certificates
+sudo apt-get install -y dvd+rw-tools cdrskin wodim eject python3 curl ca-certificates
 if ! id -nG "$USER" | grep -qw cdrom; then
   sudo usermod -aG cdrom "$USER"
   echo "Added $USER to the cdrom group (takes effect after logging out and in, or for the service at once)."

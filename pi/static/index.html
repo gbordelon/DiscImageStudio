@@ -44,13 +44,17 @@
         <label>Image <select id="burnIso"></select></label>
         <div class="row">
           <label>Speed <select id="burnSpeed">
-            <option>1</option><option>2</option><option selected>4</option><option>6</option><option>8</option><option>16</option>
+            <option>1</option><option>2</option><option selected>4</option><option>6</option><option>8</option><option>10</option>
+            <option>12</option><option>16</option><option>24</option><option>32</option><option>40</option><option>48</option>
           </select>×</label>
-          <label>Writer <select id="burnBackend"><option>growisofs</option><option>cdrskin</option></select></label>
+          <label>Writer <select id="burnBackend">
+            <option value="auto">Automatic (growisofs for DVD, cdrskin for CD)</option>
+            <option>growisofs</option><option>cdrskin</option><option>wodim</option>
+          </select></label>
         </div>
         <label class="check"><input type="checkbox" id="burnDry"> Test only (dry run / laser off)</label>
         <label>Notes for the burn log <input id="burnNotes" placeholder="e.g. Imation batch A, room 20 °C"></label>
-        <p class="warn">Always burn at the same speed you calibrated with. DVD-R is write-once.</p>
+        <p class="warn">Always burn at the same speed you calibrated with. DVD-R and CD-R are write-once.</p>
         <button id="burnBtn" class="primary">Burn</button>
       </div>
     </div>
@@ -67,7 +71,12 @@
         <img id="imagePreview" class="thumb" alt="">
       </div>
       <div class="card">
-        <h2>2 · Disc geometry</h2>
+        <h2>2 · Disc</h2>
+        <div class="row">
+          <label><input type="radio" name="genFamily" value="dvd" checked> DVD-R</label>
+          <label><input type="radio" name="genFamily" value="cd"> CD-R</label>
+          <span class="muted" id="genFamilyHint"></span>
+        </div>
         <label>Preset <select id="genPreset"></select></label>
         <div id="genGeometry" class="geom"></div>
       </div>
@@ -84,6 +93,7 @@
           <label>Volume label <input id="genLabel" maxlength="32"></label>
         </div>
         <div class="row">
+          <label>Tone levels <select id="genLevels"><option value="2">2</option><option value="4">4 (CD only)</option></select></label>
           <label>Dither <input type="number" id="genDither" min="0" max="1" step="0.05" value="0"></label>
           <label>Brightness <input type="number" id="genBright" min="-64" max="64" step="1" value="0"></label>
           <label>Start angle ° <input type="number" id="genAngle" min="-360" max="360" step="1" value="0"></label>
@@ -113,6 +123,10 @@
       </div>
       <div id="calibNew" class="hidden sub">
         <p class="muted">Calibration runs in up to three stages, each on a fresh disc. Start with <b>Coarse</b> for media without a measured preset: it finds the radii without tracing anything. Each stage's result becomes the next stage's starting geometry.</p>
+        <div class="row">
+          <label><input type="radio" name="calibFamily" value="dvd" checked> DVD-R</label>
+          <label><input type="radio" name="calibFamily" value="cd"> CD-R</label>
+        </div>
         <label>Stage <select id="calibStage">
           <option value="coarse">1 · Coarse — wide bands with angle marks (start here for new media)</option>
           <option value="boundary">2 · Boundary — light/dark regions with a wavy edge</option>
@@ -192,7 +206,7 @@
       <div class="card">
         <h2>Disc images</h2>
         <table id="isoTable"></table>
-        <label>Upload a finished ISO <input type="file" id="isoUpload" accept=".iso"></label>
+        <label>Upload a finished image (.iso, or .raw CD audio) <input type="file" id="isoUpload" accept=".iso,.raw"></label>
       </div>
       <div class="card">
         <h2>Uploaded pictures &amp; previews</h2>

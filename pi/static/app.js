@@ -50,21 +50,36 @@ function guard(fn) {
 function whenJobDone(job, callback) { S.waiters.set(job.id, callback); }
 
 // ------------------------------------------------------------------ geometry forms
-const GEOM_FIELDS = [
-  ["totalSectors", "Total sectors", 1],
-  ["usableSectors", "Usable sectors", 1],
-  ["innerRadiusMm", "Inner radius mm", "any"],
-  ["outerRadiusMm", "Outer radius mm", "any"],
-  ["channelBitLengthNm", "Channel bit nm", "any"],
-  ["pitchLinear", "Pitch c1", "any"],
-  ["pitchQuadratic", "Pitch c2", "any"],
-  ["pitchCubic", "Pitch c3", "any"],
-];
+const GEOM_FIELDS = {
+  dvd: [
+    ["totalSectors", "Total sectors", 1],
+    ["usableSectors", "Usable sectors", 1],
+    ["innerRadiusMm", "Inner radius mm", "any"],
+    ["outerRadiusMm", "Outer radius mm", "any"],
+    ["channelBitLengthNm", "Channel bit nm", "any"],
+    ["pitchLinear", "Pitch c1", "any"],
+    ["pitchQuadratic", "Pitch c2", "any"],
+    ["pitchCubic", "Pitch c3", "any"],
+  ],
+  cd: [
+    ["totalSectors", "Total sectors", 1],
+    ["usableSectors", "Usable sectors", 1],
+    ["innerRadiusMm", "Inner radius mm", "any"],
+    ["outerRadiusMm", "Outer radius mm", "any"],
+    ["velocityMmPerSecond", "Scan velocity mm/s", "any"],
+    ["pitchLinear", "Pitch c1", "any"],
+    ["pitchQuadratic", "Pitch c2", "any"],
+    ["pitchCubic", "Pitch c3", "any"],
+  ],
+};
 
-function buildGeometry(container) {
-  container.innerHTML = GEOM_FIELDS.map(([key, label, step]) =>
+function buildGeometry(container, family = "dvd") {
+  container.dataset.family = family;
+  container.innerHTML = GEOM_FIELDS[family].map(([key, label, step]) =>
     `<label>${label}<input type="number" step="${step}" data-key="${key}"></label>`).join("");
 }
+
+const radioValue = (name) => document.querySelector(`input[name=${name}]:checked`).value;
 
 function setGeometry(container, preset) {
   for (const input of container.querySelectorAll("input")) {
@@ -75,12 +90,13 @@ function setGeometry(container, preset) {
     if (value === undefined && key === "pitchCubic") value = 0;
     if (value === undefined && key === "usableSectors") value = preset?.totalSectors;
     if (value === undefined && key === "channelBitLengthNm") value = 133.3;
+    if (value === undefined && key === "velocityMmPerSecond") value = 1200;
     input.value = value ?? "";
   }
 }
 
 function readGeometry(container) {
-  const g = {};
+  const g = { family: container.dataset.family || "dvd" };
   for (const input of container.querySelectorAll("input")) {
     if (input.value === "") throw new Error(`Fill in ${input.parentElement.textContent.trim()}.`);
     g[input.dataset.key] = Number(input.value);
@@ -88,18 +104,27 @@ function readGeometry(container) {
   return g;
 }
 
-function allPresets() {
+function allPresets(family = null) {
   return [
     ...S.presets.user.map((p) => ({ ...p, label: `★ ${p.displayName || p.id}` })),
     ...S.presets.builtIn.map((p) => ({ ...p, label: p.displayName || p.id })),
-  ];
+  ].filter((p) => !family || (p.family || "dvd") === family);
 }
 
-function fillPresetSelect(select, preferred) {
-  const list = allPresets();
-  const current = select.value || preferred;
+const DEFAULT_PRESET = { dvd: "dvd-5-120mm", cd: "cd-80" };
+
+function fillPresetSelect(select, family, preferred) {
+  const list = allPresets(family);
+  const current = list.some((p) => p.id === select.value) ? select.value : (preferred || DEFAULT_PRESET[family]);
   select.innerHTML = list.map((p) => option(p.id, p.label, p.id === current)).join("");
   return list;
+}
+
+// Rebuild a geometry form for a disc family and load the selected preset into it.
+function applyFamily(family, select, container, keepValues = false) {
+  fillPresetSelect(select, family);
+  if (container.dataset.family !== family) { buildGeometry(container, family); keepValues = false; }
+  if (!keepValues) setGeometry(container, presetById(select.value));
 }
 
 function presetById(id) { return allPresets().find((p) => p.id === id); }
@@ -122,7 +147,6 @@ async function refreshStatus() {
     (s.burning ? ' · <b class="warn">burning</b>' : "");
   const devices = s.drives.length ? s.drives : [s.device];
   $("deviceSelect").innerHTML = devices.map((d) => option(d, d, d === s.device)).join("");
-  $("burnBackend").value = s.backend;
 }
 
 async function refreshJobs() {
@@ -172,16 +196,17 @@ async function refreshFiles() {
   $("genDataDir").innerHTML = f.data.map((d) => option(d, d)).join("") || option("", "(create a folder in <work>/data)");
 
   const burnable = [
-    ...f.isos.map((i) => ({ path: i.path, label: `${i.name} (${bytes(i.size)})` })),
-    ...S.calibs.filter((c) => c.hasTarget).map((c) => ({ path: `calib/${c.name}/target.iso`, label: `Calibration target: ${c.name}` })),
+    ...f.isos.map((i) => ({ path: i.path, label: `${i.name} · ${(i.family || "dvd").toUpperCase()} (${bytes(i.size)})` })),
+    ...S.calibs.filter((c) => c.hasTarget && c.targetImage).map((c) => ({
+      path: c.targetImage, label: `Calibration target: ${c.name} · ${(c.state?.family || "dvd").toUpperCase()}` })),
   ];
   const currentIso = $("burnIso").value;
   $("burnIso").innerHTML = burnable.map((b) => option(b.path, b.label, b.path === currentIso)).join("") || option("", "(no images yet)");
 
-  $("isoTable").innerHTML = f.isos.map((i) => `<tr><td>${esc(i.name)}</td><td class="num">${bytes(i.size)}</td>
+  $("isoTable").innerHTML = f.isos.map((i) => `<tr><td>${esc(i.name)}</td><td>${(i.family || "dvd").toUpperCase()}</td><td class="num">${bytes(i.size)}</td>
       <td><button class="ghost" data-burn="${esc(i.path)}">Burn…</button> <a href="${fileUrl(i.path)}" download>Download</a>
       <button class="ghost danger" data-del="${esc(i.path)}">Delete</button></td></tr>`).join("")
-    || '<tr><td class="muted">No ISOs yet.</td></tr>';
+    || '<tr><td class="muted">No disc images yet.</td></tr>';
   $("uploadTable").innerHTML = [...f.uploads, ...f.previews].map((u) => `<tr><td><a href="${fileUrl(u.path)}" target="_blank">${esc(u.path)}</a></td>
       <td class="num">${bytes(u.size)}</td><td><button class="ghost danger" data-del="${esc(u.path)}">Delete</button></td></tr>`).join("")
     || '<tr><td class="muted">Nothing uploaded.</td></tr>';
@@ -191,11 +216,9 @@ async function refreshFiles() {
 
 async function refreshPresets() {
   S.presets = await api("GET", "presets");
-  fillPresetSelect($("genPreset"), "dvd-5-120mm");
-  fillPresetSelect($("calibPreset"), "dvd-5-120mm");
-  if (!$("genGeometry").dataset.touched) setGeometry($("genGeometry"), presetById($("genPreset").value));
-  setGeometry($("calibGeometry"), presetById($("calibPreset").value));
-  $("presetTable").innerHTML = allPresets().map((p) => `<tr><td>${esc(p.label)}</td>
+  applyFamily(radioValue("genFamily"), $("genPreset"), $("genGeometry"), !!$("genGeometry").dataset.touched);
+  applyFamily(radioValue("calibFamily"), $("calibPreset"), $("calibGeometry"));
+  $("presetTable").innerHTML = allPresets().map((p) => `<tr><td>${esc(p.label)}</td><td>${(p.family || "dvd").toUpperCase()}</td>
       <td class="num">${p.innerRadiusMm?.toFixed(3)}–${p.outerRadiusMm?.toFixed(3)} mm</td>
       <td class="num">${p.totalSectors}</td>
       <td>${p.builtIn ? "" : `<button class="ghost danger" data-delpreset="${esc(p.id)}">Delete</button>`}</td></tr>`).join("");
@@ -206,14 +229,37 @@ async function checkMedia() {
   $("mediaInfo").innerHTML = '<dt>…</dt><dd>reading disc</dd>';
   const info = await api("POST", "media", { device: $("deviceSelect").value });
   const rows = [
-    ["Drive", info.drive], ["Media", info.media_type], ["Media ID", info.media_id],
-    ["Status", info.disc_status + (info.blank ? " ✓" : "")], ["Free blocks", info.free_blocks],
+    ["Drive", info.drive], ["Disc type", (info.family || "").toUpperCase()], ["Media", info.media_type],
+    ["Media ID", info.media_id], ["Manufacturer", info.manufacturer !== info.media_id ? info.manufacturer : ""],
+    ["Status", info.disc_status + (info.blank ? " ✓" : "")], ["Free sectors", info.free_blocks],
     ["Write speeds", (info.write_speeds || []).join(", ")],
   ];
   $("mediaInfo").innerHTML = (info.ok ? "" : `<dt class="bad">Error</dt><dd class="bad">${esc(info.error)}</dd>`)
     + rows.filter(([, v]) => v !== "" && v != null).map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("");
   $("mediaRaw").textContent = info.raw || "";
   if (info.media_id) $("calibMediaId").value ||= info.media_id;
+  const capacity = info.family === "cd" ? info.capacity_blocks : info.free_blocks;
+  if (info.ok && capacity && info.family) {
+    // CD presets keep 2 sectors below the ATIP lead-out; DVD usable counts come from presets.
+    const sectors = info.family === "cd" ? { totalSectors: capacity, usableSectors: capacity - 2 } : { totalSectors: capacity };
+    $("mediaInfo").insertAdjacentHTML("beforeend", `<dt></dt><dd><button class="ghost" id="useCapacity">
+      Use ${sectors.totalSectors}${sectors.usableSectors ? ` / ${sectors.usableSectors}` : ""} sectors on the Generate and Calibrate forms</button></dd>`);
+    $("useCapacity").addEventListener("click", () => {
+      for (const [radio, select, form] of [["genFamily", "genPreset", "genGeometry"], ["calibFamily", "calibPreset", "calibGeometry"]]) {
+        if (radioValue(radio) !== info.family) {
+          document.querySelector(`input[name=${radio}][value=${info.family}]`).checked = true;
+          applyFamily(info.family, $(select), $(form));
+        }
+        for (const [key, value] of Object.entries(sectors)) {
+          const input = $(form).querySelector(`input[data-key=${key}]`);
+          if (input) input.value = value;
+        }
+      }
+      $("genGeometry").dataset.touched = "1";
+      updateFamilyHint();
+      toast(`${info.family.toUpperCase()} sector counts copied. Radii still come from the preset or calibration.`);
+    });
+  }
   return info;
 }
 
@@ -222,7 +268,7 @@ async function startBurn() {
   if (!iso) throw new Error("Pick an image to burn.");
   const dry = $("burnDry").checked;
   const speed = Number($("burnSpeed").value);
-  if (!dry && !confirm(`Burn ${iso} at ${speed}× to the disc in ${$("deviceSelect").value}?\nDVD-R is write-once.`)) return;
+  if (!dry && !confirm(`Burn ${iso} at ${speed}× to the disc in ${$("deviceSelect").value}?\nRecordable discs are write-once.`)) return;
   const job = await api("POST", "jobs", {
     type: "burn", iso, speed, dryRun: dry, device: $("deviceSelect").value,
     backend: $("burnBackend").value, notes: $("burnNotes").value,
@@ -279,7 +325,10 @@ function generateBody() {
     image,
     presetId: $("genPreset").value,
     ...readGeometry($("genGeometry")),
-    tone: { dither: Number($("genDither").value), brightness: Number($("genBright").value) },
+    tone: {
+      dither: Number($("genDither").value), brightness: Number($("genBright").value),
+      levels: $("genGeometry").dataset.family === "cd" ? Number($("genLevels").value) : 2,
+    },
     startAngleDeg: Number($("genAngle").value),
   };
 }
@@ -305,12 +354,35 @@ async function generateIso() {
     if (done.result.readback) $("readbackImg").src = fileUrl(done.result.readback);
     $("burnIso").value = done.result.iso;
   });
-  toast("Generation queued. A full disc can take a while on a Pi.");
+  toast(body.family === "cd" ? "Generation queued. A CD takes a few minutes on a Pi."
+    : "Generation queued. A full DVD can take a while on a Pi.");
   refreshJobs();
 }
 
 // ------------------------------------------------------------------ calibration editor
 const STAGE_LABEL = { coarse: "Coarse", boundary: "Boundary", fine: "Fine" };
+
+// Fitted engine parameters (calib-* output) -> preset-shaped geometry for forms and presets.
+function presetFromParameters(p) {
+  const family = p.kind === "cd" ? "cd" : "dvd";
+  const g = {
+    family, totalSectors: p.totalSectors, usableSectors: p.usableSectors ?? p.totalSectors,
+    innerRadiusMm: p.innerRadiusMm, outerRadiusMm: p.outerRadiusMm,
+    pitchLinear: p.pitchLinear, pitchQuadratic: p.pitchQuadratic, pitchCubic: p.pitchCubic,
+  };
+  if (family === "cd") g.velocityMmPerSecond = p.velocityMmPerSecond ?? p.linearDensity ?? 1200;
+  else g.channelBitLengthNm = p.channelBitNm ?? p.linearDensity ?? 133.3;
+  return g;
+}
+
+function updateFamilyHint() {
+  const cd = radioValue("genFamily") === "cd";
+  $("genLevels").disabled = !cd;
+  if (!cd) $("genLevels").value = "2";
+  $("genFamilyHint").textContent = cd
+    ? "Picture only → CD audio track (.raw); with files → Mode 1 data CD. 4 tone levels allowed."
+    : "Picture only, or files + picture. 2 tone levels (use dither for greys).";
+}
 
 const Calib = (() => {
   const RECT_RADIUS_MM = 62;   // rectified canvas half-width
@@ -855,12 +927,9 @@ const Calib = (() => {
 
   function startNext(nextStage) {
     if (!nextParams || !session) return;
-    const p = nextParams;
-    const geometry = {
-      totalSectors: p.totalSectors, usableSectors: p.usableSectors ?? p.totalSectors,
-      innerRadiusMm: p.innerRadiusMm, outerRadiusMm: p.outerRadiusMm, channelBitLengthNm: p.channelBitNm,
-      pitchLinear: p.pitchLinear, pitchQuadratic: p.pitchQuadratic, pitchCubic: p.pitchCubic,
-    };
+    const geometry = presetFromParameters(nextParams);
+    document.querySelector(`input[name=calibFamily][value=${geometry.family}]`).checked = true;
+    applyFamily(geometry.family, $("calibPreset"), $("calibGeometry"), true);
     setGeometry($("calibGeometry"), geometry);
     $("calibStage").value = nextStage;
     const base = session.name.replace(/-(coarse|boundary|fine)(-\d+)?$/, "");
@@ -878,19 +947,20 @@ const Calib = (() => {
     const candidate = fit?.candidates?.[selected];
     if (!candidate) throw new Error("Run the fit first.");
     if (!candidate.residualAccepted && !confirm("This candidate is above the 0.35 mm mean / 0.8 mm max limits. Save anyway?")) return;
-    const p = candidate.parameters;
     const id = safeName($("presetId").value || session.name);
     const preset = await api("POST", "presets", {
       id, displayName: $("presetName").value || id, mediaId: session.state?.mediaId || "",
       burnSpeed: Number($("presetSpeed").value),
       description: `Calibrated on the Pi from session ${session.name}; mean ${candidate.rmsErrorMm.toFixed(3)} mm, max ${candidate.maxErrorMm.toFixed(3)} mm.`,
-      totalSectors: p.totalSectors, usableSectors: p.usableSectors ?? p.totalSectors,
-      innerRadiusMm: p.innerRadiusMm, outerRadiusMm: p.outerRadiusMm, channelBitLengthNm: p.channelBitNm,
-      pitchLinear: p.pitchLinear, pitchQuadratic: p.pitchQuadratic, pitchCubic: p.pitchCubic,
+      ...presetFromParameters(candidate.parameters),
     });
     await refreshPresets();
+    document.querySelector(`input[name=genFamily][value=${preset.family}]`).checked = true;
+    delete $("genGeometry").dataset.touched;
+    applyFamily(preset.family, $("genPreset"), $("genGeometry"));
     $("genPreset").value = preset.id;
     setGeometry($("genGeometry"), preset);
+    updateFamilyHint();
     toast(`Saved preset ${preset.id}. It is selected on the Generate tab.`);
   }
 
@@ -922,7 +992,8 @@ const Calib = (() => {
     const select = $("calibSelect");
     const current = session?.name || select.value;
     select.innerHTML = option("", "—") + S.calibs.map((c) => option(c.name,
-      `${c.name} · ${STAGE_LABEL[c.state?.stage || "fine"]}${c.hasTarget ? "" : " (target pending)"}`, c.name === current)).join("");
+      `${c.name} · ${(c.state?.family || "dvd").toUpperCase()} · ${STAGE_LABEL[c.state?.stage || "fine"]}${c.hasTarget ? "" : " (target pending)"}`,
+      c.name === current)).join("");
     if (session) {
       const updated = S.calibs.find((c) => c.name === session.name);
       if (updated) { session.hasTarget = updated.hasTarget; session.state = updated.state; renderSteps(); }
@@ -1018,6 +1089,13 @@ function wire() {
   $("genPreset").addEventListener("change", () => { setGeometry($("genGeometry"), presetById($("genPreset").value)); delete $("genGeometry").dataset.touched; });
   $("genGeometry").addEventListener("input", () => { $("genGeometry").dataset.touched = "1"; });
   $("calibPreset").addEventListener("change", () => setGeometry($("calibGeometry"), presetById($("calibPreset").value)));
+  for (const radio of document.querySelectorAll("input[name=genFamily]")) radio.addEventListener("change", () => {
+    delete $("genGeometry").dataset.touched;
+    applyFamily(radioValue("genFamily"), $("genPreset"), $("genGeometry"));
+    updateFamilyHint();
+  });
+  for (const radio of document.querySelectorAll("input[name=calibFamily]")) radio.addEventListener("change", () =>
+    applyFamily(radioValue("calibFamily"), $("calibPreset"), $("calibGeometry")));
   for (const radio of document.querySelectorAll("input[name=genMode]"))
     radio.addEventListener("change", () => $("hybridOpts").classList.toggle("hidden", radio.value !== "hybrid" || !radio.checked));
   $("previewBtn").addEventListener("click", guard(projectionPreview));
@@ -1079,8 +1157,9 @@ async function start() {
   $("login").classList.add("hidden");
   $("app").classList.remove("hidden");
   $("burnLog").href = fileUrl("logs/burns.jsonl");
-  buildGeometry($("genGeometry"));
-  buildGeometry($("calibGeometry"));
+  buildGeometry($("genGeometry"), radioValue("genFamily"));
+  buildGeometry($("calibGeometry"), radioValue("calibFamily"));
+  updateFamilyHint();
   await Promise.all([refreshPresets(), refreshFiles(), refreshJobs()]);
   setInterval(() => refreshJobs().catch(() => {}), 2000);
   setInterval(() => refreshStatus().catch(() => {}), 15000);

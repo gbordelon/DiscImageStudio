@@ -1,9 +1,15 @@
 """Optical drive helpers for the Raspberry Pi burn station.
 
-Replaces the Windows IMAPI2 path (src/DiscImageStudio.Burning) with dvd+rw-tools:
-  * dvd+rw-mediainfo  -> media identification, blank check, capacity
-  * growisofs         -> disc-at-once write of a finished ISO (default)
-  * cdrskin           -> alternative DAO writer from the xorriso package
+Replaces the Windows IMAPI2 path (src/DiscImageStudio.Burning):
+  * dvd+rw-mediainfo  -> DVD identification, blank check, capacity
+  * cdrskin -minfo    -> CD identification (ATIP lead-out, manufacturer, status)
+  * growisofs         -> disc-at-once DVD write of a finished ISO (DVD default)
+  * cdrskin           -> SAO (disc-at-once) CD audio/data writes (CD default), or DVD
+  * wodim             -> alternative CD DAO writer (cdrecord fork)
+
+CD audio images are .raw big-endian PCM, which cdrecord, wodim and cdrskin all take
+with -audio and WITHOUT -swab. Adding -swab byte-swaps the samples and produces a
+doubled ("ghosted") picture (docs/CD_AUDIO_COMPATIBILITY.md).
 
 Every command is run with an argument list, never through a shell.
 """
@@ -17,6 +23,8 @@ import subprocess
 from dataclasses import asdict, dataclass, field
 
 DVD_SECTOR_BYTES = 2048
+CD_DATA_SECTOR_BYTES = 2048
+CD_AUDIO_SECTOR_BYTES = 2352
 
 
 @dataclass
@@ -24,9 +32,11 @@ class MediaInfo:
     device: str
     ok: bool
     error: str = ""
+    family: str = ""            # "dvd" or "cd"
     drive: str = ""
     media_type: str = ""
     media_id: str = ""
+    manufacturer: str = ""
     disc_status: str = ""
     blank: bool = False
     free_blocks: int | None = None
@@ -41,7 +51,7 @@ class MediaInfo:
 def tool_status() -> dict:
     """Which external tools are installed."""
     return {name: shutil.which(name) is not None
-            for name in ("dvd+rw-mediainfo", "growisofs", "cdrskin", "eject")}
+            for name in ("dvd+rw-mediainfo", "growisofs", "cdrskin", "wodim", "eject")}
 
 
 def list_drives() -> list[str]:
@@ -65,12 +75,14 @@ def _first(pattern: str, text: str, flags: int = re.MULTILINE) -> str:
 
 
 def _int_or_none(text: str) -> int | None:
-    match = re.match(r"\s*(\d+)", text or "")
+    match = re.match(r"\s*(-?\d+)", text or "")
     return int(match.group(1)) if match else None
 
 
+# --------------------------------------------------------------------------- DVD
+
 def parse_mediainfo(device: str, text: str) -> MediaInfo:
-    info = MediaInfo(device=device, ok=True, raw=text)
+    info = MediaInfo(device=device, ok=True, family="dvd", raw=text)
     info.drive = _first(r"^INQUIRY:\s*(.+)$", text)
     info.media_type = _first(r"^\s*Mounted Media:\s*(.+)$", text)
     info.media_id = _first(r"^\s*Media ID:\s*(.+)$", text)
@@ -85,59 +97,151 @@ def parse_mediainfo(device: str, text: str) -> MediaInfo:
     if not info.media_type:
         info.ok = False
         info.error = "No disc detected (no 'Mounted Media' line)."
+    elif "CD" in info.media_type.upper() and "DVD" not in info.media_type.upper():
+        info.family = "cd"
     return info
 
 
-def read_media(device: str, timeout: float = 60) -> MediaInfo:
-    device = validate_device(device)
-    if shutil.which("dvd+rw-mediainfo") is None:
-        return MediaInfo(device=device, ok=False, error="dvd+rw-mediainfo is not installed (apt install dvd+rw-tools).")
+# --------------------------------------------------------------------------- CD
+
+def parse_cdrskin_minfo(device: str, text: str) -> MediaInfo:
+    """cdrskin -minfo, e.g.
+         Mounted media class:      CD
+         Mounted media type:       CD-R
+         disk status:              empty
+         ATIP start of lead out: 359849 (79:59/74)
+         Manufacturer: CMC Magnetics Corporation
+    """
+    info = MediaInfo(device=device, ok=True, family="cd", raw=text)
+    media_class = _first(r"^\s*Mounted media class:\s*(.+)$", text)
+    info.media_type = _first(r"^\s*Mounted media type:\s*(.+)$", text) or media_class
+    info.drive = _first(r"^\s*Vendor_info\s*:\s*'?(.+?)'?\s*$", text)
+    product = _first(r"^\s*Identifikation\s*:\s*'?(.+?)'?\s*$", text)
+    if product:
+        info.drive = f"{info.drive} {product}".strip()
+    info.disc_status = _first(r"^\s*disk status:\s*(.+)$", text, re.MULTILINE | re.IGNORECASE)
+    info.blank = info.disc_status.lower().startswith(("empty", "blank"))
+    info.manufacturer = _first(r"^\s*Manufacturer:\s*(.+)$", text)
+    info.media_id = _first(r"^\s*Product Id:\s*(.+)$", text) or info.manufacturer
+    lead_out = _int_or_none(_first(r"ATIP start of lead out:\s*(.+)$", text))
+    # Audio LBA 0 starts after the 150-sector pregap, so the lead-out LBA is the
+    # number of user sectors a disc-at-once session can hold.
+    info.capacity_blocks = lead_out
+    info.free_blocks = lead_out if info.blank else None
+    if media_class and media_class.upper() != "CD":
+        info.family = "dvd" if media_class.upper() in ("DVD", "BD") else info.family
+    if not info.media_type:
+        info.ok = False
+        info.error = "No disc detected (cdrskin printed no media type)."
+    return info
+
+
+def read_cd_media(device: str, timeout: float = 90) -> MediaInfo:
+    if shutil.which("cdrskin") is None:
+        return MediaInfo(device=device, ok=False, family="cd",
+                         error="cdrskin is not installed (sudo apt install cdrskin); it is needed for CD media.")
     try:
-        completed = subprocess.run(["dvd+rw-mediainfo", device], capture_output=True, text=True,
+        # No -eject here: it suppresses -minfo output.
+        completed = subprocess.run(["cdrskin", f"dev={device}", "-minfo"], capture_output=True, text=True,
                                    timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
-        return MediaInfo(device=device, ok=False, error="dvd+rw-mediainfo timed out; is the drive powered?")
+        return MediaInfo(device=device, ok=False, family="cd", error="cdrskin -minfo timed out; is the drive powered?")
     text = (completed.stdout or "") + (completed.stderr or "")
-    info = parse_mediainfo(device, text)
-    # Blank media can make READ CAPACITY fail and the tool exit non-zero even though
-    # the media lines are valid, so only a missing media type counts as failure.
-    if completed.returncode != 0 and not info.media_type:
+    info = parse_cdrskin_minfo(device, text)
+    if completed.returncode != 0 and info.ok and not info.media_type:
         info.ok = False
-        last_line = text.strip().splitlines()[-1] if text.strip() else ""
-        info.error = info.error or last_line or f"dvd+rw-mediainfo exited with {completed.returncode}"
+        info.error = text.strip().splitlines()[-1] if text.strip() else f"cdrskin exited with {completed.returncode}"
     return info
+
+
+# --------------------------------------------------------------------------- either
+
+def read_media(device: str, timeout: float = 60) -> MediaInfo:
+    """DVD details from dvd+rw-mediainfo; CD details from cdrskin when the disc is a CD."""
+    device = validate_device(device)
+    dvd_text = ""
+    if shutil.which("dvd+rw-mediainfo") is not None:
+        try:
+            completed = subprocess.run(["dvd+rw-mediainfo", device], capture_output=True, text=True,
+                                       timeout=timeout, check=False)
+            dvd_text = (completed.stdout or "") + (completed.stderr or "")
+            info = parse_mediainfo(device, dvd_text)
+            # Blank media can make READ CAPACITY fail and the tool exit non-zero even though
+            # the media lines are valid, so only a missing media type counts as failure.
+            if info.ok and info.family == "dvd":
+                return info
+        except subprocess.TimeoutExpired:
+            return MediaInfo(device=device, ok=False, error="dvd+rw-mediainfo timed out; is the drive powered?")
+    # dvd+rw-mediainfo reports "non-DVD media" (or nothing useful) for CDs.
+    info = read_cd_media(device, timeout=timeout + 30)
+    if not info.ok and dvd_text and "non-DVD" not in dvd_text and "CD" not in dvd_text:
+        info.error = "No disc detected."
+    return info
+
+
+def image_kind(path: str) -> str:
+    """'cd-audio' for .raw, otherwise 'iso'; whether an ISO is CD or DVD comes from its sidecar."""
+    return "cd-audio" if path.lower().endswith(".raw") else "iso"
+
+
+def image_sectors(path: str, family: str) -> int:
+    size = os.path.getsize(path)
+    unit = CD_AUDIO_SECTOR_BYTES if image_kind(path) == "cd-audio" else (
+        CD_DATA_SECTOR_BYTES if family == "cd" else DVD_SECTOR_BYTES)
+    if size % unit:
+        raise ValueError(f"Image size {size} is not a multiple of {unit} bytes.")
+    return size // unit
 
 
 def iso_sectors(path: str) -> int:
-    size = os.path.getsize(path)
-    if size % DVD_SECTOR_BYTES:
-        raise ValueError(f"ISO size {size} is not a multiple of {DVD_SECTOR_BYTES} bytes.")
-    return size // DVD_SECTOR_BYTES
+    return image_sectors(path, "dvd")
 
 
-def check_fit(info: MediaInfo, image_path: str) -> list[str]:
+def check_fit(info: MediaInfo, image_path: str, family: str = "dvd") -> list[str]:
     """Problems that must stop a burn. An empty list means it is safe to start."""
     problems = []
     if not info.ok:
         problems.append(info.error or "Disc could not be read.")
         return problems
-    if not info.blank:
-        problems.append(f"Disc is not blank (status: {info.disc_status or 'unknown'}). DVD-R can only be written once.")
-    if "DVD-R" not in info.media_type.upper() or "DVD+R" in info.media_type.upper():
-        problems.append(f"Expected DVD-R media; drive reports '{info.media_type}'. "
-                        "The DVD engine models DVD-R sector information only.")
-    sectors = iso_sectors(image_path)
+    media = info.media_type.upper()
+    if family == "cd":
+        if info.family != "cd" or not re.search(r"CD-R(W)?\b", media):
+            problems.append(f"This is a CD image, but the drive reports '{info.media_type}'. Insert a blank CD-R.")
+        if not info.blank:
+            problems.append(f"Disc is not blank (status: {info.disc_status or 'unknown'}). CD-R can only be written once.")
+    else:
+        if info.family != "dvd" or "DVD-R" not in media or "DVD+R" in media:
+            problems.append(f"Expected DVD-R media; drive reports '{info.media_type}'. "
+                            "The DVD engine models DVD-R sector information only.")
+        if not info.blank:
+            problems.append(f"Disc is not blank (status: {info.disc_status or 'unknown'}). DVD-R can only be written once.")
+    if problems:
+        return problems
+    sectors = image_sectors(image_path, family)
     if info.free_blocks is not None and sectors > info.free_blocks:
-        problems.append(f"Image needs {sectors} sectors but the disc has {info.free_blocks} free blocks.")
+        problems.append(f"Image needs {sectors} sectors but the disc holds {info.free_blocks}. "
+                        "Lower Usable sectors to the disc's capacity and generate again.")
     return problems
 
 
-def burn_command(backend: str, device: str, image_path: str, speed: int, dry_run: bool = False) -> list[str]:
+def default_backend(family: str) -> str:
+    return "cdrskin" if family == "cd" else "growisofs"
+
+
+def burn_command(backend: str, device: str, image_path: str, speed: int, dry_run: bool = False,
+                 family: str = "dvd") -> list[str]:
     device = validate_device(device)
-    if not isinstance(speed, int) or not 1 <= speed <= 24:
-        raise ValueError("Write speed must be an integer 1-24.")
+    if not isinstance(speed, int) or not 1 <= speed <= 52:
+        raise ValueError("Write speed must be an integer 1-52.")
     image_path = os.path.realpath(image_path)
+    audio = image_kind(image_path) == "cd-audio"
+    if audio and family != "cd":
+        raise ValueError(".raw audio images can only go to CD media.")
+    if backend in ("", "auto", None):
+        backend = default_backend(family)
     if backend == "growisofs":
+        if family == "cd":
+            raise ValueError("growisofs writes DVDs only; choose cdrskin or wodim for CDs.")
         # -dvd-compat closes the disc; force DAO so the user data starts at a fixed
         # place with no incremental-recording link blocks inside the picture.
         command = ["growisofs", "-dvd-compat", "-use-the-force-luke=dao", f"-speed={speed}"]
@@ -145,11 +249,15 @@ def burn_command(backend: str, device: str, image_path: str, speed: int, dry_run
             command.append("-dry-run")
         command += ["-Z", f"{device}={image_path}"]
         return command
-    if backend == "cdrskin":
-        command = ["cdrskin", "-v", f"dev={device}", "-sao", f"speed={speed}", "-eject"]
+    if backend in ("cdrskin", "wodim"):
+        if backend == "wodim" and family != "cd":
+            raise ValueError("Use growisofs or cdrskin for DVDs.")
+        # One track, disc-at-once, standard 150-sector pregap; never -swab for .raw audio.
+        command = [backend, "-v", f"dev={device}", "-sao" if backend == "cdrskin" else "-dao",
+                   f"speed={speed}", "-eject"]
         if dry_run:
             command.append("-dummy")
-        command.append(image_path)
+        command += ["-audio" if audio else "-data", image_path]
         return command
     raise ValueError(f"Unknown burn backend: {backend}")
 
@@ -159,7 +267,7 @@ _CDRSKIN_PROGRESS = re.compile(r"(\d+)\s+of\s+(\d+)\s+MB written")
 
 
 def parse_progress(line: str) -> float | None:
-    """Return 0-100 from a growisofs or cdrskin progress line."""
+    """Return 0-100 from a growisofs, cdrskin or wodim progress line."""
     match = _GROWISOFS_PROGRESS.search(line)
     if match:
         return float(match.group(1) or match.group(2))
