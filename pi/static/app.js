@@ -179,7 +179,7 @@ function renderJobs() {
     const cancel = (job.status === "queued" || (running && job.kind !== "burn"))
       ? ` <button class="ghost" data-cancel="${job.id}">Cancel</button>` : "";
     return `<div class="job" data-job="${job.id}"><div class="title">${esc(job.title)}</div>
-      <div class="meta"><span class="${cls}">${esc(job.status)}</span>${job.step ? " · " + esc(job.step) : ""}${job.progress != null && running ? " · " + pct.toFixed(1) + "%" : ""}${cancel}</div>
+      <div class="meta"><span class="${cls}">${esc(job.status)}</span>${job.step ? " · " + esc(job.step) : ""}${job.progress != null && running ? " · " + pct.toFixed(1) + "%" : ""}${job.meta?.actualSpeed ? ` · drive writing at ${job.meta.actualSpeed}× (asked ${job.meta.speed}×)` : ""}${cancel}</div>
       ${bar}${job.error ? `<div class="bad meta">${esc(job.error)}</div>` : ""}</div>`;
   }).join("") || '<p class="muted">No jobs yet.</p>';
   $("jobLog").classList.toggle("hidden", !S.selectedJob);
@@ -232,11 +232,12 @@ async function checkMedia() {
     ["Drive", info.drive], ["Disc type", (info.family || "").toUpperCase()], ["Media", info.media_type],
     ["Media ID", info.media_id], ["Manufacturer", info.manufacturer !== info.media_id ? info.manufacturer : ""],
     ["Status", info.disc_status + (info.blank ? " ✓" : "")], ["Free sectors", info.free_blocks],
-    ["Write speeds", (info.write_speeds || []).join(", ")],
+    ["Write speeds (drive)", (info.write_speeds || []).join(", ")],
   ];
   $("mediaInfo").innerHTML = (info.ok ? "" : `<dt class="bad">Error</dt><dd class="bad">${esc(info.error)}</dd>`)
     + rows.filter(([, v]) => v !== "" && v != null).map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("");
   $("mediaRaw").textContent = info.raw || "";
+  markDriveSpeeds(info.write_speeds || []);
   if (info.media_id) $("calibMediaId").value ||= info.media_id;
   const capacity = info.family === "cd" ? info.capacity_blocks : info.free_blocks;
   if (info.ok && capacity && info.family) {
@@ -261,6 +262,20 @@ async function checkMedia() {
     });
   }
   return info;
+}
+
+// Label the speed menu with the speeds the drive reports for this disc. Other values
+// still work: the drive picks the nearest speed it supports.
+function markDriveSpeeds(speeds) {
+  const offered = new Set(speeds.map((s) => Math.round(parseFloat(s))).filter((n) => n > 0));
+  for (const opt of $("burnSpeed").options) {
+    const n = Number(opt.value || opt.textContent.replace(/\D.*/, ""));
+    opt.value = String(n);
+    opt.textContent = offered.has(n) ? `${n} ✓` : String(n);
+  }
+  $("burnSpeedHint").textContent = offered.size
+    ? `✓ = speeds this drive reports for the loaded disc. Others are rounded by the drive to one it supports.`
+    : "";
 }
 
 async function startBurn() {

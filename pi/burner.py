@@ -136,6 +136,41 @@ def parse_cdrskin_minfo(device: str, text: str) -> MediaInfo:
     return info
 
 
+_SPEED_X = re.compile(r"(\d+(?:\.\d+)?)\s*x\b", re.IGNORECASE)
+
+
+def parse_cd_speeds(text: str) -> list[str]:
+    """Write speeds from `cdrskin --list_speeds`. The exact line format is not documented,
+    so take every "<n>x" on lines that mention a write speed, keeping the L/H guesses."""
+    values: list[float] = []
+    notes: dict[float, str] = {}
+    for line in text.splitlines():
+        lower = line.lower()
+        if "speed" not in lower or "read" in lower:
+            continue
+        for match in _SPEED_X.finditer(line):
+            value = float(match.group(1))
+            if value <= 0:
+                continue
+            if value not in values:
+                values.append(value)
+            if re.search(r"write speed\s*L\b", line, re.IGNORECASE):
+                notes[value] = " (lowest)"
+            elif re.search(r"write speed\s*H\b", line, re.IGNORECASE):
+                notes[value] = " (highest)"
+    return [f"{value:g}x{notes.get(value, '')}" for value in sorted(values)]
+
+
+def read_cd_speeds(device: str, timeout: float = 60) -> tuple[list[str], str]:
+    try:
+        completed = subprocess.run(["cdrskin", f"dev={device}", "--list_speeds"], capture_output=True,
+                                   text=True, timeout=timeout, check=False)
+    except (subprocess.TimeoutExpired, OSError):
+        return [], ""
+    text = (completed.stdout or "") + (completed.stderr or "")
+    return parse_cd_speeds(text), text
+
+
 def read_cd_media(device: str, timeout: float = 90) -> MediaInfo:
     if shutil.which("cdrskin") is None:
         return MediaInfo(device=device, ok=False, family="cd",
@@ -148,6 +183,10 @@ def read_cd_media(device: str, timeout: float = 90) -> MediaInfo:
         return MediaInfo(device=device, ok=False, family="cd", error="cdrskin -minfo timed out; is the drive powered?")
     text = (completed.stdout or "") + (completed.stderr or "")
     info = parse_cdrskin_minfo(device, text)
+    if info.ok:
+        info.write_speeds, speed_text = read_cd_speeds(device)
+        if speed_text:
+            info.raw += "\n--- cdrskin --list_speeds ---\n" + speed_text
     if completed.returncode != 0 and info.ok and not info.media_type:
         info.ok = False
         info.error = text.strip().splitlines()[-1] if text.strip() else f"cdrskin exited with {completed.returncode}"
@@ -273,6 +312,24 @@ def burn_command(backend: str, device: str, image_path: str, speed: int, dry_run
 
 _GROWISOFS_PROGRESS = re.compile(r"\(\s*([\d.]+)%\)|([\d.]+)%\s+done")
 _CDRSKIN_PROGRESS = re.compile(r"(\d+)\s+of\s+(\d+)\s+MB written")
+
+
+_ACTUAL_SPEED = [
+    re.compile(r"at speed\s+(\d+(?:\.\d+)?)", re.IGNORECASE),          # "Starting to write ... at speed 24.0"
+    re.compile(r"MB written.*?(\d+(?:\.\d+)?)x\.?\s*$"),              # cdrskin / wodim progress, "... 24.0x."
+    re.compile(r"@\s*(\d+(?:\.\d+)?)x"),                                # growisofs, "( 12.3%) @4.0x"
+]
+
+
+def parse_actual_speed(line: str) -> float | None:
+    """The write speed a burner reports while writing (what the drive chose)."""
+    for pattern in _ACTUAL_SPEED:
+        match = pattern.search(line)
+        if match:
+            value = float(match.group(1))
+            if value > 0:
+                return value
+    return None
 
 
 def parse_progress(line: str) -> float | None:

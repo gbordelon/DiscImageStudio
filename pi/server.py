@@ -417,6 +417,10 @@ class JobManager:
                         continue
                     job.log.append(line)
                     progress = burner.parse_progress(line) if job.kind == "burn" else None
+                    if job.kind == "burn":
+                        actual = burner.parse_actual_speed(line)
+                        if actual is not None:
+                            job.meta["actualSpeed"] = actual
                     if progress is None:
                         match = PERCENT_RE.search(line)
                         progress = float(match.group(1)) if match else None
@@ -589,7 +593,8 @@ def make_burn_job(body: dict) -> Job:
         return burner.check_fit(info, str(image), family)
 
     def done(job: Job):
-        record.update(iso=rel, family=family, speed=speed, backend=backend, dryRun=dry_run, finished=time.time(),
+        record.update(iso=rel, family=family, speed=speed, actualSpeed=job.meta.get("actualSpeed"),
+                      backend=backend, dryRun=dry_run, finished=time.time(),
                       sectors=burner.image_sectors(str(image), family), notes=body.get("notes", ""))
         with open(CFG.dir("logs") / "burns.jsonl", "a", encoding="utf-8") as log:
             log.write(json.dumps(record) + "\n")
