@@ -435,7 +435,7 @@ internal static class CalibrationCommands
         long sectors = root.GetProperty("totalSectors").GetInt64();
         double length = cd
             ? sectors / 75.0 * OptionalDouble(root, "velocityMmPerSecond", CdDiscParameters.StandardLinearVelocityMmPerSecond)
-            : sectors * (double)CalibrationTarget.DvdChannelBitsPerSector
+            : sectors * (double)CalibrationParameters.DvdChannelBitsPerSector
                 * OptionalDouble(root, "channelBitNm", DvdStreamingOptions.StandardChannelBitLengthNm) * 1e-6;
         double[] c =
         [
