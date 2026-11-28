@@ -125,6 +125,7 @@ function applyFamily(family, select, container, keepValues = false) {
   fillPresetSelect(select, family);
   if (container.dataset.family !== family) { buildGeometry(container, family); keepValues = false; }
   if (!keepValues) setGeometry(container, presetById(select.value));
+  if (container.id === "genGeometry" && typeof Editor !== "undefined") Editor.refresh();
 }
 
 function presetById(id) { return allPresets().find((p) => p.id === id); }
@@ -329,8 +330,7 @@ async function uploadImage() {
 }
 
 function showImagePreview() {
-  const name = $("imageSelect").value;
-  $("imagePreview").src = name ? fileUrl("uploads/" + name) : "";
+  guard(() => Editor.load($("imageSelect").value))();
 }
 
 function generateBody() {
@@ -344,7 +344,6 @@ function generateBody() {
       dither: Number($("genDither").value), brightness: Number($("genBright").value),
       levels: $("genGeometry").dataset.family === "cd" ? Number($("genLevels").value) : 2,
     },
-    startAngleDeg: Number($("genAngle").value),
   };
 }
 
@@ -373,6 +372,216 @@ async function generateIso() {
     : "Generation queued. A full DVD can take a while on a Pi.");
   refreshJobs();
 }
+
+// ------------------------------------------------------------------ picture editor
+// Client-side composition on the disc. "Save edited picture" bakes rotation, zoom, offset,
+// mirror, inversion and background into a square PNG laid out the way the engines map a
+// picture: the square spans ±R mm around the disc centre, where R is the DVD outer radius,
+// or for CD the radius where the usable sectors end. Tone (levels, dither, brightness) is
+// not baked in: the engine applies it, and the "Disc preview" here only approximates it.
+const Editor = (() => {
+  const canvas = $("editCanvas");
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  const VIEW_R = 61;           // mm shown from the centre to the canvas edge
+  let img = null, inverted = null, name = "";
+  let st = defaults();
+  let drag = null, pending = 0;
+
+  function defaults() { return { rot: 0, zoomLog: 0, x: 0, y: 0, mirror: false, invert: false, bg: $("editBg").value || "#ffffff" }; }
+  const zoom = () => Math.pow(2, st.zoomLog);
+
+  function geometry() {
+    const form = $("genGeometry");
+    const get = (key) => Number(form.querySelector(`input[data-key=${key}]`)?.value);
+    const family = form.dataset.family || "dvd";
+    const ri = get("innerRadiusMm") || 24, ro = get("outerRadiusMm") || 58;
+    const total = get("totalSectors") || 1, usable = get("usableSectors") || total;
+    // Constant-pitch approximation of where the written area ends.
+    const end = Math.sqrt(ri * ri + (ro * ro - ri * ri) * Math.min(1, usable / total));
+    return { family, ri, end, imageR: family === "cd" ? end : ro };
+  }
+
+  function source() {
+    if (!img) return null;
+    if (!st.invert) return img;
+    if (!inverted) {
+      const c = document.createElement("canvas");
+      c.width = img.naturalWidth; c.height = img.naturalHeight;
+      const g = c.getContext("2d");
+      g.drawImage(img, 0, 0);
+      const data = g.getImageData(0, 0, c.width, c.height);
+      for (let i = 0; i < data.data.length; i += 4) {
+        data.data[i] = 255 - data.data[i]; data.data[i + 1] = 255 - data.data[i + 1]; data.data[i + 2] = 255 - data.data[i + 2];
+      }
+      g.putImageData(data, 0, 0);
+      inverted = c;
+    }
+    return inverted;
+  }
+
+  // Draw background + transformed picture into a square of n px spanning ±r mm.
+  function drawPicture(g2, n, r, geo) {
+    g2.save();
+    g2.fillStyle = st.bg;
+    g2.fillRect(0, 0, n, n);
+    const pic = source();
+    if (pic) {
+      const s = n / (2 * r);
+      g2.translate(n / 2 + st.x * s, n / 2 + st.y * s);
+      g2.rotate(st.rot * Math.PI / 180);
+      g2.scale(st.mirror ? -1 : 1, 1);
+      const w = pic.naturalWidth || pic.width, h = pic.naturalHeight || pic.height;
+      const fit = (2 * geo.imageR * s) / Math.min(w, h) * zoom();
+      g2.scale(fit, fit);
+      g2.imageSmoothingEnabled = true;
+      g2.imageSmoothingQuality = "high";
+      g2.drawImage(pic, -w / 2, -h / 2);
+    }
+    g2.restore();
+  }
+
+  // Deterministic per-pixel phase in [0,1), standing in for the engine's per-byte dither phase.
+  const phase = (x, y) => {
+    let h = (x * 374761393 + y * 668265263) | 0;
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  };
+
+  function render() {
+    pending = 0;
+    const n = canvas.width, geo = geometry();
+    drawPicture(ctx, n, VIEW_R, geo);
+    const tone = radioValue("editView") === "tone";
+    const data = ctx.getImageData(0, 0, n, n), px = data.data;
+    const levels = geo.family === "cd" ? Number($("genLevels").value) : 2;
+    const dither = Math.min(1, Math.max(0, Number($("genDither").value) || 0));
+    const bright = Number($("genBright").value) || 0;
+    const mmPerPx = (2 * VIEW_R) / n, c = n / 2;
+    for (let y = 0; y < n; y++) {
+      const ym = (y + 0.5 - c) * mmPerPx;
+      for (let x = 0; x < n; x++) {
+        const xm = (x + 0.5 - c) * mmPerPx, r = Math.hypot(xm, ym), i = (y * n + x) * 4;
+        const inRing = r >= geo.ri && r <= geo.end;
+        if (tone && inRing) {
+          const gray = 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2];
+          const adj = Math.min(255, Math.max(0, gray + bright));
+          let out;
+          if (levels === 4) {
+            const level = Math.min(3, Math.max(0, Math.floor(adj / 85 + 0.5 + dither * (phase(x, y) - 0.5))));
+            out = level * 85;
+          } else {
+            out = adj >= 128 + dither * 255 * (phase(x, y) - 0.5) ? 255 : 0;
+          }
+          px[i] = px[i + 1] = px[i + 2] = out;
+        } else if (!inRing) {
+          // Not written: show the picture faintly so its placement stays visible.
+          const k = r > 60 || r < 7.5 ? 0.12 : 0.3;
+          px[i] = px[i] * k + 20 * (1 - k); px[i + 1] = px[i + 1] * k + 20 * (1 - k); px[i + 2] = px[i + 2] * k + 22 * (1 - k);
+        }
+      }
+    }
+    ctx.putImageData(data, 0, 0);
+    const ring = (radius, color, dash) => {
+      ctx.beginPath(); ctx.arc(c, c, radius / mmPerPx, 0, Math.PI * 2);
+      ctx.strokeStyle = color; ctx.setLineDash(dash); ctx.lineWidth = 1; ctx.stroke(); ctx.setLineDash([]);
+    };
+    ring(60, "rgba(255,255,255,.5)", [4, 4]); ring(7.5, "rgba(255,255,255,.5)", [4, 4]);
+    ring(geo.ri, "rgba(80,200,255,.8)", []); ring(geo.end, "rgba(80,200,255,.8)", []);
+    if (!img) {
+      ctx.fillStyle = "#aaa"; ctx.font = "15px system-ui"; ctx.textAlign = "center";
+      ctx.fillText("Upload or pick a picture", c, c);
+      ctx.textAlign = "start";
+    }
+    $("rotVal").textContent = `${st.rot}°`;
+    $("zoomVal").textContent = `${Math.round(zoom() * 100)}%`;
+    $("brightVal").textContent = String(bright);
+    $("editInfo").textContent = `Written ring ${geo.ri.toFixed(1)}–${geo.end.toFixed(1)} mm (blue). The picture's shorter side spans ±${geo.imageR.toFixed(1)} mm at 100% zoom. Drag to move · wheel to zoom.`;
+  }
+
+  const schedule = () => { if (!pending) pending = requestAnimationFrame(render); };
+
+  function syncInputs() {
+    $("editRot").value = st.rot; $("editZoom").value = st.zoomLog;
+    $("editX").value = +st.x.toFixed(2); $("editY").value = +st.y.toFixed(2);
+    $("editMirror").checked = st.mirror; $("editInvert").checked = st.invert; $("editBg").value = st.bg;
+  }
+
+  async function load(fileName) {
+    name = fileName || "";
+    inverted = null;
+    st = defaults();
+    syncInputs();
+    $("editSaved").textContent = "";
+    if (!name) { img = null; schedule(); return; }
+    const next = new Image();
+    await new Promise((resolve, reject) => { next.onload = resolve; next.onerror = () => reject(new Error("Could not load the picture.")); next.src = fileUrl("uploads/" + name); });
+    if (name !== fileName) return;   // a newer selection won
+    img = next;
+    schedule();
+  }
+
+  async function save() {
+    if (!img) throw new Error("Upload or pick a picture first.");
+    const geo = geometry(), n = 2048;
+    const out = document.createElement("canvas");
+    out.width = out.height = n;
+    drawPicture(out.getContext("2d"), n, geo.imageR, geo);
+    const blob = await new Promise((resolve) => out.toBlob(resolve, "image/png"));
+    const taken = new Set([...$("imageSelect").options].map((o) => o.value));
+    const base = name.replace(/\.[^.]+$/, "").replace(/-edit(-\d+)?$/, "");
+    let fileName = `${base}-edit.png`, k = 2;
+    while (taken.has(fileName)) fileName = `${base}-edit-${k++}.png`;
+    const result = await uploadBlob(`upload?kind=image&name=${encodeURIComponent(fileName)}`, blob);
+    await refreshFiles();
+    $("imageSelect").value = result.name;
+    await load(result.name);
+    $("editSaved").textContent = `Saved as ${result.name} and selected for generation. It is laid out for a ${geo.family.toUpperCase()} with these disc settings (picture radius ${geo.imageR.toFixed(1)} mm).`;
+    toast(`Saved ${result.name}`);
+  }
+
+  canvas.addEventListener("pointerdown", (e) => {
+    if (!img) return;
+    canvas.setPointerCapture(e.pointerId);
+    drag = { x: e.clientX, y: e.clientY, sx: st.x, sy: st.y };
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    if (!drag) return;
+    const mmPerScreenPx = (2 * VIEW_R) / canvas.getBoundingClientRect().width;
+    st.x = drag.sx + (e.clientX - drag.x) * mmPerScreenPx;
+    st.y = drag.sy + (e.clientY - drag.y) * mmPerScreenPx;
+    $("editX").value = +st.x.toFixed(2); $("editY").value = +st.y.toFixed(2);
+    schedule();
+  });
+  const endDrag = () => { drag = null; };
+  canvas.addEventListener("pointerup", endDrag);
+  canvas.addEventListener("pointercancel", endDrag);
+  canvas.addEventListener("wheel", (e) => {
+    if (!img) return;
+    e.preventDefault();
+    st.zoomLog = Math.min(2, Math.max(-2, st.zoomLog - e.deltaY * 0.0015));
+    $("editZoom").value = st.zoomLog;
+    schedule();
+  }, { passive: false });
+
+  $("editRot").addEventListener("input", () => { st.rot = Number($("editRot").value); schedule(); });
+  for (const button of document.querySelectorAll("[data-rot]")) button.addEventListener("click", () => {
+    st.rot = ((st.rot + Number(button.dataset.rot) + 540) % 360) - 180;
+    $("editRot").value = st.rot; schedule();
+  });
+  $("editZoom").addEventListener("input", () => { st.zoomLog = Number($("editZoom").value); schedule(); });
+  $("editX").addEventListener("input", () => { st.x = Number($("editX").value) || 0; schedule(); });
+  $("editY").addEventListener("input", () => { st.y = Number($("editY").value) || 0; schedule(); });
+  $("editMirror").addEventListener("change", () => { st.mirror = $("editMirror").checked; schedule(); });
+  $("editInvert").addEventListener("change", () => { st.invert = $("editInvert").checked; schedule(); });
+  $("editBg").addEventListener("change", () => { st.bg = $("editBg").value; schedule(); });
+  $("editReset").addEventListener("click", () => { st = defaults(); syncInputs(); schedule(); });
+  $("editSave").addEventListener("click", guard(save));
+  for (const id of ["genLevels", "genDither", "genBright"]) $(id).addEventListener("input", schedule);
+  for (const radio of document.querySelectorAll("input[name=editView]")) radio.addEventListener("change", schedule);
+  $("genGeometry").addEventListener("input", schedule);
+
+  return { load, refresh: schedule };
+})();
 
 // ------------------------------------------------------------------ calibration editor
 const STAGE_LABEL = { coarse: "Coarse", boundary: "Boundary", fine: "Fine" };
@@ -1154,7 +1363,7 @@ function wire() {
   $("burnBtn").addEventListener("click", guard(startBurn));
   $("imageFile").addEventListener("change", guard(uploadImage));
   $("imageSelect").addEventListener("change", showImagePreview);
-  $("genPreset").addEventListener("change", () => { setGeometry($("genGeometry"), presetById($("genPreset").value)); delete $("genGeometry").dataset.touched; });
+  $("genPreset").addEventListener("change", () => { setGeometry($("genGeometry"), presetById($("genPreset").value)); delete $("genGeometry").dataset.touched; Editor.refresh(); });
   $("genGeometry").addEventListener("input", () => { $("genGeometry").dataset.touched = "1"; });
   $("calibPreset").addEventListener("change", () => setGeometry($("calibGeometry"), presetById($("calibPreset").value)));
   for (const radio of document.querySelectorAll("input[name=genFamily]")) radio.addEventListener("change", () => {

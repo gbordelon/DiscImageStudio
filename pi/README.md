@@ -55,7 +55,14 @@ Options: `--device /dev/sr0`, `--backend growisofs|cdrskin`, `--token …`, `--h
      (≥12 points), then **Reverse-infer**. Accept when the mean error is ≤ 0.35 mm and the maximum
      is ≤ 0.8 mm, and **Save as preset**.
 3. If the arms on a Fine disc wind around the disc, the starting radii are too far off: go back to Coarse.
-4. **Generate tab:** pick your picture and the new preset. Run **Projection preview**, then **Generate ISO**.
+4. **Generate tab → Picture editor:** rotate, zoom, move (drag), mirror and invert the picture on a
+   live disc preview that shows the written ring and approximates the tone settings (levels, dither,
+   brightness). **Save edited picture** writes a 2048 px square laid out the way the engine maps pictures
+   (DVD: ±outer radius; CD: ±radius where the usable sectors end), uploads it and selects it.
+   Brightness shifts the black/white threshold, so it only changes mid-greys.
+   There is no start-angle control: the drive starts writing at an arbitrary rotation, so the burned
+   picture has no fixed "up" relative to anything but the label print.
+ pick your picture and the new preset. Run **Projection preview**, then **Generate ISO**.
    The simulated read-back preview is made automatically.
 5. **Burn** the ISO. Each burn is logged to `<work>/logs/burns.jsonl` with the media details.
 

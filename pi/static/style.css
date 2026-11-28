@@ -77,3 +77,9 @@ td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: now
 code { font-size: 12px; }
 .hint { font-size: 13px; background: var(--bg); border-left: 3px solid var(--accent); padding: 6px 10px; border-radius: 4px; }
 table.edges { margin: 8px 0; max-width: 560px; } table.edges th { font-weight: 500; color: var(--muted); font-size: 12px; }
+.card.wide { grid-column: 1 / -1; }
+.editor { display: grid; grid-template-columns: minmax(0, 640px) minmax(260px, 1fr); gap: 18px; align-items: start; }
+@media (max-width: 900px) { .editor { grid-template-columns: 1fr; } }
+.editorView canvas { width: 100%; max-width: 640px; aspect-ratio: 1; background: #111; border-radius: 8px; cursor: grab; touch-action: none; display: block; }
+.editorView canvas:active { cursor: grabbing; }
+.editorControls input[type=range] { width: 100%; display: block; margin-top: 4px; }
