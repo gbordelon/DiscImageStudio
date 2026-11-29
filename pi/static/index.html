@@ -55,7 +55,7 @@
         <p class="muted" id="burnSpeedHint"></p>
         <label class="check"><input type="checkbox" id="burnDry"> Test only (dry run / laser off)</label>
         <label>Notes for the burn log <input id="burnNotes" placeholder="e.g. Imation batch A, room 20 °C"></label>
-        <p class="warn">Always burn at the same speed you calibrated with. DVD-R and CD-R are write-once.</p>
+        <p class="warn">Always burn at the same speed you calibrated with. DVD±R and CD-R are write-once.</p>
         <button id="burnBtn" class="primary">Burn</button>
       </div>
     </div>
@@ -151,7 +151,7 @@
       <div class="card">
         <h2>2 · Disc</h2>
         <div class="row">
-          <label><input type="radio" name="genFamily" value="dvd" checked> DVD-R</label>
+          <label><input type="radio" name="genFamily" value="dvd" checked> DVD±R</label>
           <label><input type="radio" name="genFamily" value="cd"> CD-R</label>
           <span class="muted" id="genFamilyHint"></span>
         </div>
@@ -253,7 +253,7 @@
       <div id="calibNew" class="hidden sub">
         <p class="muted">Calibration runs in up to three stages, each on a fresh disc. Start with <b>Coarse</b> for media without a measured preset: it finds the radii without tracing anything. Each stage's result becomes the next stage's starting geometry.</p>
         <div class="row">
-          <label><input type="radio" name="calibFamily" value="dvd" checked> DVD-R</label>
+          <label><input type="radio" name="calibFamily" value="dvd" checked> DVD±R</label>
           <label><input type="radio" name="calibFamily" value="cd"> CD-R</label>
         </div>
         <label>Stage <select id="calibStage">

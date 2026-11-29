@@ -249,11 +249,14 @@ def check_fit(info: MediaInfo, image_path: str, family: str = "dvd") -> list[str
         if not info.blank:
             problems.append(f"Disc is not blank (status: {info.disc_status or 'unknown'}). CD-R can only be written once.")
     else:
-        if info.family != "dvd" or "DVD-R" not in media or "DVD+R" in media:
-            problems.append(f"Expected DVD-R media; drive reports '{info.media_type}'. "
-                            "The DVD engine models DVD-R sector information only.")
+        # DVD-R and DVD+R carry the same sectors (PSN, ID, scrambling, ECC, EFM+), so the engine's
+        # pattern applies to both. Double-layer and rewritable discs are left out: the engine models
+        # one layer, and RW media behave differently when blank or formatted.
+        recordable = info.family == "dvd" and re.search(r"DVD[-+]R\b", media) and "RW" not in media
+        if not recordable or "DL" in media or "DOUBLE" in media or "DUAL" in media:
+            problems.append(f"Expected a single-layer DVD-R or DVD+R; drive reports '{info.media_type}'.")
         if not info.blank:
-            problems.append(f"Disc is not blank (status: {info.disc_status or 'unknown'}). DVD-R can only be written once.")
+            problems.append(f"Disc is not blank (status: {info.disc_status or 'unknown'}). DVD±R can only be written once.")
     if problems:
         return problems
     sectors = image_sectors(image_path, family)
