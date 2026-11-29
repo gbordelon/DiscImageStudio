@@ -66,11 +66,16 @@ Options: `--device /dev/sr0`, `--backend growisofs|cdrskin`, `--token …`, `--h
    The simulated read-back preview is made automatically.
 5. **Burn** the ISO. Each burn is logged to `<work>/logs/burns.jsonl` with the media details.
 
-### Multi-disc walls (2 × 3, 3 × 2, 3 × 3)
+### Multi-disc walls (grids and hexagonal)
 
 * In the picture editor choose a **Layout**. One picture spans the whole wall; **Spacing** is the
   edge-to-edge gap between discs in mm (the same for rows and columns). The size of the whole wall is
   shown beside the layout buttons.
+* **Hexagonal layouts** (Hex 7, 9, 10, 17, 19, or **Rows:** with your own discs per row such as `4-3-4`)
+  put each row half a disc sideways and √3/2 of a disc lower, so touching discs nest and cover the most
+  wall (about 91% of the area for a large wall; the readout shows the cover for the chosen shape).
+  Choosing a hexagonal layout sets the spacing to 0 (touching); raise it for a gap. Up to 7 rows of 1–7
+  discs, 30 discs in total. A row of the same length as the one above zig-zags left and right.
 * **Fit** shows the whole wall; **Full size (1:1)** draws it at real size (96 CSS px per inch), sharp on
   high-resolution screens, to judge pixelation. The resolution readout gives the picture's
   pixels per mm / dpi on the disc and warns below 4 px/mm.
@@ -82,7 +87,7 @@ Options: `--device /dev/sr0`, `--backend growisofs|cdrskin`, `--token …`, `--h
 * The **Layouts** panel shows each disc's status (queued, generating, ready, burned), a position map,
   **Burn next disc**, **Open in editor**, and a **1:1 mounting template** SVG with disc outlines, centres,
   12 o'clock arrows and a 100 mm bar to check the print scale.
-* Rows are lettered from the top and columns numbered from the left, seen from the front.
+* Rows are lettered from the top (A–G) and discs numbered from the left within each row, seen from the front.
 
 Hybrid discs (files plus picture): copy a folder into `<work>/data/<name>` and choose
 *Files + picture*.

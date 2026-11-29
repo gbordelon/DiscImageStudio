@@ -424,6 +424,25 @@ const Editor = (() => {
   const DISC_MM = 120, HOLE_R = 7.5, DISC_R = 60, MARGIN_MM = 8;
   const MM_PER_CSS_PX = 25.4 / 96;      // CSS reference pixel: 1/96 inch
   const GRIDS = { "1x1": [1, 1], "2x3": [2, 3], "3x2": [3, 2], "3x3": [3, 3] };
+  // Hexagonal layouts are keyed "hex-3-4-3": discs per row, top to bottom. Neighbouring rows
+  // sit half a disc sideways and √3/2 of a disc apart, so with no spacing every disc touches
+  // its neighbours (the densest way to pack circles: about 91% of the area).
+  const HEX_MAX_ROWS = 7, HEX_MAX_PER_ROW = 7, HEX_MAX_DISCS = 30;
+  function parseShape(key) {
+    if (GRIDS[key]) { const [rows, cols] = GRIDS[key]; return { hex: false, rows: Array(rows).fill(cols) }; }
+    const m = /^hex-(\d+(?:-\d+)*)$/.exec(key || "");
+    if (!m) return null;
+    const rows = m[1].split("-").map(Number);
+    if (rows.length > HEX_MAX_ROWS || rows.some((n) => n < 1 || n > HEX_MAX_PER_ROW)
+        || rows.reduce((a, b) => a + b, 0) > HEX_MAX_DISCS || rows.reduce((a, b) => a + b, 0) < 2) return null;
+    return { hex: true, rows };
+  }
+  const shapeLabel = (key) => {
+    const shape = parseShape(key);
+    if (!shape) return key;
+    if (!shape.hex) return key === "1x1" ? "Single" : key.replace("x", " × ");
+    return `Hex ${shape.rows.join("-")} (${shape.rows.reduce((a, b) => a + b, 0)} discs)`;
+  };
   const canvas = $("editCanvas");
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
   let img = null, inverted = null, name = "";
@@ -440,22 +459,62 @@ const Editor = (() => {
   }
   const zoom = () => Math.pow(2, st.zoomLog);
   const isLayout = () => st.grid !== "1x1";
-  const letters = "ABC";
+  const letters = "ABCDEFG";
 
+  // Disc centres in mm, centred on the layout's bounding box. Rows are lettered from the top,
+  // discs numbered from the left within each row.
   function discs() {
-    const [rows, cols] = GRIDS[st.grid];
-    const pitch = DISC_MM + st.gap, out = [];
-    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
-      const id = `${letters[r]}${c + 1}`;
-      out.push({ id, row: r, col: c, x: (c - (cols - 1) / 2) * pitch, y: (r - (rows - 1) / 2) * pitch,
-                 included: !st.excluded.includes(id) });
-    }
+    const shape = parseShape(st.grid) || parseShape("1x1");
+    const pitch = DISC_MM + st.gap, rowPitch = shape.hex ? pitch * Math.sqrt(3) / 2 : pitch, out = [];
+    let offset = 0;
+    shape.rows.forEach((n, r) => {
+      // Column positions are offset + k (in pitches). Hex rows must sit half a pitch from the row
+      // above: centre the row if its length allows that, otherwise zig-zag left and right.
+      const centred = -(n - 1) / 2;
+      if (!shape.hex || r === 0) offset = centred;
+      else if (Math.abs(Math.abs(centred - offset) % 1 - 0.5) < 1e-9) offset = centred;
+      else offset = r % 2 ? centred + 0.5 : centred - 0.5;
+      for (let c = 0; c < n; c++) {
+        const id = `${letters[r]}${c + 1}`;
+        out.push({ id, row: r, col: c, x: (offset + c) * pitch, y: r * rowPitch, included: !st.excluded.includes(id) });
+      }
+    });
+    const xs = out.map((d) => d.x), ys = out.map((d) => d.y);
+    const cx = (Math.min(...xs) + Math.max(...xs)) / 2, cy = (Math.min(...ys) + Math.max(...ys)) / 2;
+    for (const d of out) { d.x -= cx; d.y -= cy; }
     return out;
   }
 
   function extent() {
-    const [rows, cols] = GRIDS[st.grid];
-    return { w: cols * DISC_MM + (cols - 1) * st.gap, h: rows * DISC_MM + (rows - 1) * st.gap, rows, cols };
+    const list = discs(), shape = parseShape(st.grid) || parseShape("1x1");
+    const xs = list.map((d) => d.x), ys = list.map((d) => d.y);
+    const w = Math.max(...xs) - Math.min(...xs) + DISC_MM, h = Math.max(...ys) - Math.min(...ys) + DISC_MM;
+    return { w, h, rows: shape.rows.length, cols: Math.max(...shape.rows), count: list.length, hex: shape.hex,
+             cover: (list.length * Math.PI * DISC_R * DISC_R) / (w * h) };
+  }
+
+  // Which disc covers a point: a coarse bucket grid so each pixel checks only nearby discs.
+  function discLocator(list) {
+    const cell = DISC_MM, minX = Math.min(...list.map((d) => d.x)) - DISC_R, minY = Math.min(...list.map((d) => d.y)) - DISC_R;
+    const cols = Math.ceil((Math.max(...list.map((d) => d.x)) + DISC_R - minX) / cell) + 1;
+    const rows = Math.ceil((Math.max(...list.map((d) => d.y)) + DISC_R - minY) / cell) + 1;
+    const buckets = Array.from({ length: cols * rows }, () => []);
+    list.forEach((d, i) => {
+      for (let by = Math.floor((d.y - DISC_R - minY) / cell); by <= Math.floor((d.y + DISC_R - minY) / cell); by++)
+        for (let bx = Math.floor((d.x - DISC_R - minX) / cell); bx <= Math.floor((d.x + DISC_R - minX) / cell); bx++)
+          if (bx >= 0 && by >= 0 && bx < cols && by < rows) buckets[by * cols + bx].push(i);
+    });
+    // Returns [disc index or -1, distance from that disc's centre].
+    return (xm, ym) => {
+      const bx = Math.floor((xm - minX) / cell), by = Math.floor((ym - minY) / cell);
+      if (bx < 0 || by < 0 || bx >= cols || by >= rows) return [-1, Infinity];
+      let best = -1, br = Infinity;
+      for (const i of buckets[by * cols + bx]) {
+        const r = Math.hypot(xm - list[i].x, ym - list[i].y);
+        if (r < br) { br = r; best = i; }
+      }
+      return [best, br];
+    };
   }
 
   function geometry() {
@@ -578,17 +637,13 @@ const Editor = (() => {
     const dither = Math.min(1, Math.max(0, Number($("genDither").value) || 0));
     const bright = Number($("genBright").value) || 0;
     const [wr, wg, wb] = hex(st.wall), silver = [201, 204, 209];
-    const { rows, cols } = extent(), pitch = DISC_MM + st.gap;
-    const included = discs().map((d) => d.included);
+    const list = discs(), locate = discLocator(list);
+    const included = list.map((d) => d.included);
     for (let y = 0; y < h; y++) {
       const ym = (y + 0.5 - h / 2) / s;
-      const r0 = Math.min(rows - 1, Math.max(0, Math.round(ym / pitch + (rows - 1) / 2)));
-      const dy = ym - (r0 - (rows - 1) / 2) * pitch;
       for (let x = 0; x < w; x++) {
         const xm = (x + 0.5 - w / 2) / s;
-        const c0 = Math.min(cols - 1, Math.max(0, Math.round(xm / pitch + (cols - 1) / 2)));
-        const dx = xm - (c0 - (cols - 1) / 2) * pitch;
-        const r = Math.hypot(dx, dy), i = (y * w + x) * 4;
+        const [k0, r] = locate(xm, ym), i = (y * w + x) * 4;
         let R = px[i], G = px[i + 1], B = px[i + 2];
         if (r > DISC_R || r < HOLE_R) {
           // Wall (or the hole): the picture only faintly, to show what falls in the gaps.
@@ -605,7 +660,7 @@ const Editor = (() => {
           else out = adj >= 128 + dither * 255 * (phase(x, y) - 0.5) ? 255 : 0;
           R = G = B = out;
         }
-        if (!included[r0 * cols + c0] && r <= DISC_R) {
+        if (k0 >= 0 && !included[k0] && r <= DISC_R) {
           R = R * 0.35 + wr * 0.65; G = G * 0.35 + wg * 0.65; B = B * 0.35 + wb * 0.65;
         }
         px[i] = R; px[i + 1] = G; px[i + 2] = B;
@@ -639,9 +694,10 @@ const Editor = (() => {
         ctx.strokeStyle = "#ff7a00"; ctx.lineWidth = 2.5 * ratio; ctx.stroke();
       }
     }
-    if (isLayout() && extent().cols > 1) {
+    const top = discs().filter((d) => d.row === 0);
+    if (isLayout() && top.length > 1 && st.gap > 0) {
       // Spacing dimension between the first two discs of the top row.
-      const d = discs(), y = d[0].y - DISC_R + 12;
+      const d = top, y = d[0].y - DISC_R + 12;
       const [x1, yy] = P(d[0].x + DISC_R, y), [x2] = P(d[1].x - DISC_R, y);
       ctx.strokeStyle = "#7fb2ff"; ctx.fillStyle = "#9cc2ff"; ctx.lineWidth = ratio;
       ctx.beginPath(); ctx.moveTo(x1, yy); ctx.lineTo(x2, yy);
@@ -663,7 +719,8 @@ const Editor = (() => {
     $("brightVal").textContent = String(Number($("genBright").value) || 0);
     $("gapVal").textContent = `${st.gap} mm`;
     $("layoutSize").textContent = isLayout()
-      ? `${e.w.toFixed(0)} × ${e.h.toFixed(0)} mm · ${(e.w / 25.4).toFixed(1)} × ${(e.h / 25.4).toFixed(1)} in`
+      ? `${e.count} discs · ${e.w.toFixed(0)} × ${e.h.toFixed(0)} mm · ${(e.w / 25.4).toFixed(1)} × ${(e.h / 25.4).toFixed(1)} in`
+        + ` · discs cover ${Math.round(e.cover * 100)}% of that box${st.gap === 0 ? " · touching" : ""}`
       : "";
     $("editInfo").textContent = (view.full
       ? "Full size: 1 mm on screen ≈ 1 mm on the disc (assumes 96 CSS px per inch; screens vary a little). Scroll to look around. "
@@ -690,14 +747,18 @@ const Editor = (() => {
   const schedule = () => { if (!pending) pending = requestAnimationFrame(render); };
 
   function applyGridUi() {
-    for (const b of $("layoutSeg").querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.grid === st.grid));
+    const preset = [...document.querySelectorAll("#layoutSeg button, #hexSeg button[data-grid]")].some((b) => b.dataset.grid === st.grid);
+    for (const b of document.querySelectorAll("#layoutSeg button, #hexSeg button")) {
+      b.setAttribute("aria-pressed", String(b.dataset.grid ? b.dataset.grid === st.grid : !preset && st.grid.startsWith("hex-")));
+    }
+    if (st.grid.startsWith("hex-")) $("hexRows").value = st.grid.slice(4);
     const layout = isLayout();
     $("layoutControls").classList.toggle("hidden", !layout);
     $("singleSave").classList.toggle("hidden", layout);
     $("layoutSave").classList.toggle("hidden", !layout);
     $("singleActions").classList.toggle("hidden", layout);
     $("layoutActionsNote").classList.toggle("hidden", !layout);
-    if (!GRIDS[st.grid] || !layout) selected = null;
+    if (!parseShape(st.grid) || !layout) selected = null;
     else if (selected && !discs().some((d) => d.id === selected)) selected = null;
   }
 
@@ -729,9 +790,10 @@ const Editor = (() => {
   async function restore(layout) {
     if (!layout.image) throw new Error("This layout has no source picture recorded.");
     $("imageSelect").value = layout.image;
-    st = { ...defaults(), grid: `${layout.rows}x${layout.cols}`, gap: layout.gapMm, excluded: [] };
+    const shapeKey = layout.shape || `${layout.rows}x${layout.cols}`;
+    st = { ...defaults(), grid: shapeKey, gap: layout.gapMm, excluded: [] };
     await load(layout.image, true);
-    st = { ...st, ...(layout.editor || {}), grid: `${layout.rows}x${layout.cols}`, gap: layout.gapMm,
+    st = { ...st, ...(layout.editor || {}), grid: shapeKey, gap: layout.gapMm,
            excluded: layout.discs.filter((d) => !d.included).map((d) => d.id) };
     inverted = null;
     $("layoutName").value = layout.name;
@@ -809,9 +871,9 @@ const Editor = (() => {
       }
       entries.push(entry);
     }
-    const [rows, cols] = GRIDS[st.grid];
+    const { rows, cols } = extent();
     await api("POST", "layouts", {
-      name: layoutName, rows, cols, gapMm: st.gap, family: geo.family, image: name, presetId: $("genPreset").value,
+      name: layoutName, shape: st.grid, rows, cols, gapMm: st.gap, family: geo.family, image: name, presetId: $("genPreset").value,
       geometry: geometryForm, tone, discs: entries,
       editor: { rot: st.rot, zoomLog: st.zoomLog, x: st.x, y: st.y, mirror: st.mirror, invert: st.invert, bg: st.bg,
                 marks: st.marks, wall: st.wall },
@@ -860,11 +922,18 @@ const Editor = (() => {
     schedule();
   }, { passive: false });
 
-  for (const b of $("layoutSeg").querySelectorAll("button")) b.addEventListener("click", () => {
-    st.grid = b.dataset.grid; st.excluded = [];
+  const setShape = (key) => {
+    if (!parseShape(key)) { toast("Hex rows: 2 to 30 discs, up to 7 rows of 1–7, like 3-4-3."); return; }
+    // Hexagonal packing is about touching discs: start from no spacing when switching to it.
+    if (key.startsWith("hex-") && !st.grid.startsWith("hex-")) setGap(0);
+    st.grid = key; st.excluded = [];
     applyGridUi(); schedule();
-  });
-  const setGap = (value) => { st.gap = Math.min(200, Math.max(0, Number(value) || 0)); $("editGap").value = Math.min(80, st.gap); $("editGapNum").value = st.gap; schedule(); };
+  };
+  for (const b of document.querySelectorAll("#layoutSeg button, #hexSeg button[data-grid]")) b.addEventListener("click", () => setShape(b.dataset.grid));
+  $("hexCustom").addEventListener("click", () => setShape(`hex-${$("hexRows").value.trim().replace(/[\s,]+/g, "-")}`));
+  $("hexRows").addEventListener("keydown", (e) => { if (e.key === "Enter") $("hexCustom").click(); });
+  function setGap(value) { setGapNow(value); }
+  const setGapNow = (value) => { st.gap = Math.min(200, Math.max(0, Number(value) || 0)); $("editGap").value = Math.min(80, st.gap); $("editGapNum").value = st.gap; schedule(); };
   $("editGap").addEventListener("input", () => setGap($("editGap").value));
   $("editGapNum").addEventListener("input", () => setGap($("editGapNum").value));
   $("editMarks").addEventListener("change", () => { st.marks = $("editMarks").checked; schedule(); });
@@ -902,7 +971,7 @@ const Editor = (() => {
   $("genGeometry").addEventListener("input", schedule);
   window.addEventListener("resize", schedule);
 
-  return { load: (n) => load(n, true), restore, refresh: schedule, discs, state: () => st };
+  return { load: (n) => load(n, true), restore, refresh: schedule, discs, state: () => st, shapeLabel };
 })();
 
 // ------------------------------------------------------------------ layout output panel
@@ -931,7 +1000,7 @@ const Layouts = (() => {
     const rows = layout.discs.map((d) => ({ d, s: discStatus(layout, d) }));
     const included = rows.filter((r) => r.d.included);
     const ready = included.filter((r) => r.s.ready).length, burned = included.filter((r) => r.s.burned).length;
-    $("layoutMeta").textContent = `${layout.rows} × ${layout.cols} · ${layout.gapMm} mm spacing · ${(layout.family || "dvd").toUpperCase()} · ${ready} of ${included.length} images made · ${burned} burned`;
+    $("layoutMeta").textContent = `${Editor.shapeLabel(layout.shape || `${layout.rows}x${layout.cols}`)} · ${layout.gapMm} mm spacing · ${(layout.family || "dvd").toUpperCase()} · ${ready} of ${included.length} images made · ${burned} burned`;
     $("layoutBar").style.width = `${included.length ? (100 * ready) / included.length : 0}%`;
     $("layoutTable").innerHTML = `<tr><th>Disc</th><th>Crop</th><th>Image</th><th>Status</th><th></th></tr>` + rows.map(({ d, s }) => `
       <tr><td><b>${esc(d.id)}</b></td>
@@ -940,8 +1009,13 @@ const Layouts = (() => {
         <td><span class="chip ${s.cls}">${esc(s.text)}</span></td>
         <td>${s.ready ? `<button class="ghost" data-burn="isos/${esc(d.iso)}">Burn…</button>` : ""}</td></tr>`).join("");
     const colors = { burned: ["#e3f3e8", "#1f6a35"], ready: ["#d7e3ff", "#1a3fa0"], busy: ["#ffe6c2", "#8a4b00"], todo: ["#55585e", "#e8e8e6"], off: ["#3a3c41", "#8a8d93"] };
-    $("layoutMap").style.gridTemplateColumns = `repeat(${layout.cols}, minmax(0, 1fr))`;
-    $("layoutMap").innerHTML = rows.map(({ d, s }) => `<div style="background:${colors[s.cls][0]};color:${colors[s.cls][1]}">${esc(d.id)}</div>`).join("");
+    // Map of the wall, drawn from the saved disc centres so any shape works.
+    const xs = layout.discs.map((d) => d.xMm), ys = layout.discs.map((d) => d.yMm);
+    const x0 = Math.min(...xs) - 62, y0 = Math.min(...ys) - 62;
+    const vw = Math.max(...xs) - Math.min(...xs) + 124, vh = Math.max(...ys) - Math.min(...ys) + 124;
+    $("layoutMap").innerHTML = `<svg viewBox="${x0} ${y0} ${vw} ${vh}" role="img" aria-label="Layout map">${rows.map(({ d, s }) => `
+      <circle cx="${d.xMm}" cy="${d.yMm}" r="58" fill="${colors[s.cls][0]}"/>
+      <text x="${d.xMm}" y="${d.yMm}" fill="${colors[s.cls][1]}" font-size="34" font-weight="650" text-anchor="middle" dominant-baseline="central">${esc(d.id)}</text>`).join("")}</svg>`;
     const next = rows.find((r) => r.d.included && r.s.ready && !r.s.burned);
     $("layoutBurnNext").disabled = !next;
     $("layoutBurnNext").textContent = next ? `Burn next disc: ${next.d.id}` : "Burn next disc";
@@ -960,9 +1034,11 @@ const Layouts = (() => {
   function template() {
     const layout = current();
     if (!layout) return;
-    const m = 15, w = layout.cols * 120 + (layout.cols - 1) * layout.gapMm, h = layout.rows * 120 + (layout.rows - 1) * layout.gapMm;
+    const xs = layout.discs.map((d) => d.xMm), ys = layout.discs.map((d) => d.yMm);
+    const m = 15, w = Math.max(...xs) - Math.min(...xs) + 120, h = Math.max(...ys) - Math.min(...ys) + 120;
     const W = w + 2 * m, H = h + 2 * m + 20;
-    const cx = (d) => m + w / 2 + d.xMm, cy = (d) => m + h / 2 + d.yMm;
+    const cx = (d) => m + 60 + d.xMm - Math.min(...xs), cy = (d) => m + 60 + d.yMm - Math.min(...ys);
+    const label = Editor.shapeLabel(layout.shape || `${layout.rows}x${layout.cols}`);
     const parts = layout.discs.map((d) => `
   <g>
     <circle cx="${cx(d)}" cy="${cy(d)}" r="60" fill="none" stroke="#000" stroke-width="0.3"/>
@@ -973,12 +1049,12 @@ const Layouts = (() => {
   </g>`).join("");
     const svg = `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="${W}mm" height="${H}mm" viewBox="0 0 ${W} ${H}">
-  <title>${esc(layout.name)} mounting template, ${layout.rows} x ${layout.cols}, ${layout.gapMm} mm spacing, 1:1</title>
+  <title>${esc(layout.name)} mounting template, ${esc(label)}, ${layout.gapMm} mm spacing, 1:1</title>
   <rect x="0.5" y="0.5" width="${W - 1}" height="${H - 1}" fill="none" stroke="#999" stroke-width="0.2"/>${parts}
   <g font-family="sans-serif" font-size="5">
     <path d="M${m} ${H - 12} h100 M${m} ${H - 15} v6 M${m + 100} ${H - 15} v6" stroke="#000" stroke-width="0.3"/>
     <text x="${m + 50}" y="${H - 14}" text-anchor="middle">100 mm: measure this to check the print is at 100%</text>
-    <text x="${W - m}" y="${H - 9}" text-anchor="end">${esc(layout.name)} · ${layout.rows}×${layout.cols} · gap ${layout.gapMm} mm · arrows point to 12 o'clock</text>
+    <text x="${W - m}" y="${H - 9}" text-anchor="end">${esc(layout.name)} · ${esc(label)} · gap ${layout.gapMm} mm · arrows point to 12 o'clock</text>
   </g>
 </svg>`;
     const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));

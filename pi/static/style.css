@@ -92,8 +92,10 @@ table.edges { margin: 8px 0; max-width: 560px; } table.edges th { font-weight: 5
 #editScroll canvas:active { cursor: grabbing; }
 .layoutOut { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 20px; align-items: start; }
 @media (max-width: 900px) { .layoutOut { grid-template-columns: 1fr; } }
-#layoutMap { display: grid; gap: 6px; background: #2a2c31; padding: 10px; border-radius: 8px; max-width: 240px; }
-#layoutMap div { aspect-ratio: 1; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-weight: 650; font-size: 13px; }
+#layoutMap { background: #2a2c31; padding: 10px; border-radius: 8px; max-width: 280px; }
+#layoutMap svg { display: block; width: 100%; height: auto; }
+#hexSeg { margin-top: 6px; flex-wrap: wrap; }
+#hexSeg input { width: 7em; margin-left: 4px; }
 .chip { padding: 2px 9px; border-radius: 999px; font-size: 12px; white-space: nowrap; }
 .chip.burned { background: #e3f3e8; color: #1f6a35; } .chip.ready { background: #eaf0ff; color: #2456d6; }
 .chip.busy { background: #fff3e0; color: #8a4b00; } .chip.todo { background: #f0f0ec; color: #55595f; } .chip.off { background: none; color: var(--muted); }

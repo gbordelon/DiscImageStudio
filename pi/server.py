@@ -832,33 +832,51 @@ def read_json(path: Path):
 LAYOUT_GRIDS = {(1, 1), (2, 3), (3, 2), (3, 3)}
 
 
+def layout_rows(shape: str) -> list[int]:
+    """Discs per row for a layout shape: "2x3" style grids or hexagonal "hex-3-4-3"."""
+    m = re.fullmatch(r"([1-3])x([1-3])", shape)
+    if m:
+        rows, cols = int(m.group(1)), int(m.group(2))
+        if (rows, cols) not in LAYOUT_GRIDS:
+            raise ApiError(400, "Grid layouts are 1x1, 2x3, 3x2 or 3x3.")
+        return [cols] * rows
+    m = re.fullmatch(r"hex-([1-7](?:-[1-7]){0,6})", shape)
+    if not m:
+        raise ApiError(400, "Layout must be a grid (2x3, 3x2, 3x3) or hexagonal rows like hex-3-4-3.")
+    lengths = [int(n) for n in m.group(1).split("-")]
+    if not 2 <= sum(lengths) <= 30:
+        raise ApiError(400, "Hexagonal layouts hold 2 to 30 discs.")
+    return lengths
+
+
 def save_layout(body: dict) -> dict:
     """A multi-disc layout: the editor state plus one entry per disc. Pictures and ISOs
     are ordinary uploads/ and isos/ files; this only records how they belong together."""
     name = safe_name(body.get("name"), "layout name")
-    rows = integer(body.get("rows"), "rows", 1, 3)
-    cols = integer(body.get("cols"), "cols", 1, 3)
-    if (rows, cols) not in LAYOUT_GRIDS:
-        raise ApiError(400, "Layout must be 1x1, 2x3, 3x2 or 3x3.")
+    shape = str(body.get("shape") or f'{body.get("rows")}x{body.get("cols")}')[:40]
+    row_lengths = layout_rows(shape)
+    rows, cols = len(row_lengths), max(row_lengths)
     gap = num(body.get("gapMm", 0), "gapMm", 0, 200)
     discs = body.get("discs")
-    if not isinstance(discs, list) or len(discs) != rows * cols:
-        raise ApiError(400, "discs must list every position of the grid.")
+    if not isinstance(discs, list) or len(discs) != sum(row_lengths):
+        raise ApiError(400, "discs must list every position of the layout.")
+    expected = {f"{'ABCDEFG'[r]}{c + 1}" for r, n in enumerate(row_lengths) for c in range(n)}
     clean = []
     for disc in discs:
         if not isinstance(disc, dict):
             raise ApiError(400, "Each disc must be an object.")
         disc_id = str(disc.get("id", ""))
-        if not re.fullmatch(r"[A-C][1-3]", disc_id):
-            raise ApiError(400, "Disc ids are A1 to C3.")
+        if disc_id not in expected:
+            raise ApiError(400, f"Disc id {disc_id[:8]!r} does not belong to layout {shape}.")
+        expected.discard(disc_id)
         entry = {"id": disc_id, "included": bool(disc.get("included", True)),
-                 "xMm": num(disc.get("xMm", 0), "xMm", -500, 500), "yMm": num(disc.get("yMm", 0), "yMm", -500, 500)}
+                 "xMm": num(disc.get("xMm", 0), "xMm", -2000, 2000), "yMm": num(disc.get("yMm", 0), "yMm", -2000, 2000)}
         for key, folder in (("picture", "uploads"), ("iso", "isos")):
             if disc.get(key):
                 entry[key] = safe_name(disc[key], key)
         clean.append(entry)
     layout = {
-        "name": name, "rows": rows, "cols": cols, "gapMm": gap, "saved": time.time(),
+        "name": name, "shape": shape, "rows": rows, "cols": cols, "gapMm": gap, "saved": time.time(),
         "family": disc_family(body), "image": safe_name(body["image"], "image") if body.get("image") else None,
         "presetId": str(body.get("presetId") or "")[:100],
         "geometry": disc_geometry(body.get("geometry") or {}) if body.get("geometry") else None,

@@ -81,6 +81,15 @@
                 <button data-grid="3x2">3 × 2</button>
                 <button data-grid="3x3">3 × 3</button>
               </div>
+              <div class="seg" role="group" aria-label="Hexagonal layout" id="hexSeg" title="Hexagonal: each row sits half a disc sideways, so touching discs cover the most wall">
+                <button data-grid="hex-2-3-2">Hex 7</button>
+                <button data-grid="hex-3-3-3">Hex 9</button>
+                <button data-grid="hex-3-4-3">Hex 10</button>
+                <button data-grid="hex-3-4-3-4-3">Hex 17</button>
+                <button data-grid="hex-3-4-5-4-3">Hex 19</button>
+                <button id="hexCustom">Rows:</button>
+                <input id="hexRows" size="9" value="4-3-4" aria-label="Discs per row, top to bottom" title="Discs per row, top to bottom, like 4-3-4">
+              </div>
               <span class="muted" id="layoutSize"></span>
             </div>
             <div id="editScroll"><canvas id="editCanvas" width="640" height="640"></canvas></div>
