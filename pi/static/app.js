@@ -176,6 +176,7 @@ function showTab(name) {
   for (const tab of document.querySelectorAll(".tab")) tab.classList.toggle("hidden", tab.id !== "tab-" + name);
   if (name === "calibrate") requestAnimationFrame(() => Calib.resize());
   if (name === "text") TextRing.render();
+  if (name === "qr") QrRing.render();
 }
 
 async function refreshStatus() {
@@ -1089,6 +1090,28 @@ const Layouts = (() => {
   return { refresh, render };
 })();
 
+// ------------------------------------------------------------------ ring artwork helpers (text and QR rings)
+function downloadSvg(svg, baseName) {
+  const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
+  const a = document.createElement("a");
+  a.href = url; a.download = `${safeName(baseName)}.svg`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+// Rasterise at 2048 px, save as an uploaded picture and open it in the Generate tab's editor.
+async function svgAsDiscPicture(svg, baseName) {
+  const name = safeName(baseName);
+  const blob = await rasterizeSvg(new File([svg], `${name}.svg`, { type: "image/svg+xml" }));
+  const result = await uploadBlob(`upload?kind=image&name=${encodeURIComponent(name + ".png")}`, blob);
+  await refreshFiles();
+  $("imageSelect").value = result.name;
+  if (!$("genOutput").value) $("genOutput").value = result.name.replace(/\.[^.]+$/, "");
+  showTab("generate");
+  await Editor.load(result.name);
+  toast(`Saved ${result.name}. In the editor keep zoom at 100% and the layout on Single so the ring stays where you set it.`);
+}
+
 // ------------------------------------------------------------------ text ring
 // Text set on circles around the hub. Each line is a ring; the SVG is sized like an editor
 // picture (±imageR mm around the disc centre), so it can go straight to the Generate tab.
@@ -1231,26 +1254,8 @@ const TextRing = (() => {
     toast(`Added font ${family}`);
   }
 
-  function download() {
-    const name = safeName($("trName").value || "text-ring");
-    const url = URL.createObjectURL(new Blob([exportSvg()], { type: "image/svg+xml" }));
-    const a = document.createElement("a");
-    a.href = url; a.download = `${name}.svg`;
-    document.body.appendChild(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
-  }
-
-  async function useAsPicture() {
-    const name = safeName($("trName").value || "text-ring");
-    const blob = await rasterizeSvg(new File([exportSvg()], `${name}.svg`, { type: "image/svg+xml" }));
-    const result = await uploadBlob(`upload?kind=image&name=${encodeURIComponent(name + ".png")}`, blob);
-    await refreshFiles();
-    $("imageSelect").value = result.name;
-    if (!$("genOutput").value) $("genOutput").value = result.name.replace(/\.[^.]+$/, "");
-    showTab("generate");
-    await Editor.load(result.name);
-    toast(`Saved ${result.name}. In the editor keep zoom at 100% and the layout on Single so the ring stays where you set it.`);
-  }
+  const download = () => downloadSvg(exportSvg(), $("trName").value || "text-ring");
+  const useAsPicture = () => svgAsDiscPicture(exportSvg(), $("trName").value || "text-ring");
 
   function wire() {
     fillFonts();
@@ -1261,6 +1266,249 @@ const TextRing = (() => {
     $("trDownload").addEventListener("click", guard(download));
     $("trUse").addEventListener("click", guard(useAsPicture));
     document.fonts?.ready?.then(() => render());
+  }
+  return { wire, render };
+})();
+
+// ------------------------------------------------------------------ QR ring
+// Square QR codes spaced evenly around the hub. Codes come from the built-in generator (qr.js)
+// or from uploaded pictures. With several codes they alternate; "copies" repeats the set.
+const QrRing = (() => {
+  const DISC_R = 60, HOLE_R = 7.5;
+  const codes = [];          // { kind: "gen", label, payload, level, version, modules } | { kind: "img", label, dataUrl }
+  let orient = "out", draft = null;
+
+  const val = (id) => $(id).value;
+  const wifiEscape = (t) => t.replace(/([\;,:"])/g, "\\$1");
+  function payload() {
+    switch (val("qrType")) {
+      case "url": {
+        const v = val("qrUrl").trim();
+        if (!v) throw new Error("Enter a web address.");
+        return /^[a-z][a-z0-9+.-]*:/i.test(v) ? v : `https://${v}`;
+      }
+      case "text":
+        if (!val("qrText")) throw new Error("Enter some text.");
+        return val("qrText");
+      case "email": {
+        const to = val("qrEmail").trim();
+        if (!to) throw new Error("Enter an email address.");
+        const q = [["subject", val("qrEmailSubject")], ["body", val("qrEmailBody")]].filter(([, v]) => v)
+          .map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&");
+        return `mailto:${to}${q ? `?${q}` : ""}`;
+      }
+      case "phone": {
+        const n = val("qrPhone").replace(/[^\d+*#]/g, "");
+        if (!n) throw new Error("Enter a phone number.");
+        return `tel:${n}`;
+      }
+      case "sms": {
+        const n = val("qrSmsNumber").replace(/[^\d+*#]/g, "");
+        if (!n) throw new Error("Enter a phone number.");
+        return `SMSTO:${n}:${val("qrSmsBody")}`;
+      }
+      case "wifi": {
+        const ssid = val("qrWifiSsid"), sec = val("qrWifiSec");
+        if (!ssid) throw new Error("Enter the network name.");
+        return `WIFI:T:${sec};S:${wifiEscape(ssid)};${sec !== "nopass" ? `P:${wifiEscape(val("qrWifiPass"))};` : ""}${$("qrWifiHidden").checked ? "H:true;" : ""};`;
+      }
+    }
+    throw new Error("Unknown type.");
+  }
+  function labelFor(type, text) {
+    const names = { url: "Website", text: "Text", email: "Email", phone: "Phone", sms: "SMS", wifi: "Wi-Fi" };
+    const shown = type === "wifi" ? val("qrWifiSsid") : type === "email" ? val("qrEmail") : type === "phone" ? val("qrPhone")
+      : type === "sms" ? val("qrSmsNumber") : text;
+    return `${names[type]}: ${shown}`;
+  }
+
+  function drawCode(canvas, modules, quiet = 4) {
+    const n = modules.length + 2 * quiet, ctx = canvas.getContext("2d");
+    const k = Math.floor(canvas.width / n), off = Math.floor((canvas.width - k * n) / 2);
+    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = "#000";
+    modules.forEach((row, y) => row.forEach((dark, x) => { if (dark) ctx.fillRect(off + (x + quiet) * k, off + (y + quiet) * k, k, k); }));
+  }
+
+  function updateDraft() {
+    for (const div of $("qrFields").querySelectorAll("[data-for]")) div.classList.toggle("on", div.dataset.for === val("qrType"));
+    try {
+      const text = payload(), level = val("qrLevel");
+      const code = QR.encode(text, level);
+      draft = { kind: "gen", label: labelFor(val("qrType"), text), payload: text, level, version: code.version, modules: code.modules };
+      drawCode($("qrPreviewCode"), code.modules);
+      const bytes = new TextEncoder().encode(text).length;
+      $("qrCodeInfo").innerHTML = `Version ${code.version}: ${code.size} × ${code.size} modules, level ${level}, ${bytes} bytes.<br>`
+        + `<span class="muted">Contents: <code>${esc(text.length > 120 ? text.slice(0, 120) + "…" : text)}</code></span>`;
+      $("qrAdd").disabled = false;
+    } catch (error) {
+      draft = null;
+      const ctx = $("qrPreviewCode").getContext("2d"); ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, 180, 180);
+      $("qrCodeInfo").textContent = error.message;
+      $("qrAdd").disabled = true;
+    }
+  }
+
+  function thumb(code) {
+    if (code.kind === "img") return code.dataUrl;
+    const c = document.createElement("canvas"); c.width = c.height = 240;
+    drawCode(c, code.modules, 2);
+    return c.toDataURL();
+  }
+
+  function renderList() {
+    $("qrList").innerHTML = codes.length ? codes.map((c, i) => `
+      <div class="qrItem"><img src="${c.thumb}" alt="">
+        <div class="label" title="${esc(c.label)}">${i + 1}. ${esc(c.label)}</div>
+        <div class="row">
+          <button class="ghost" data-move="${i}" data-dir="-1" ${i === 0 ? "disabled" : ""} title="Earlier">◀</button>
+          <button class="ghost" data-move="${i}" data-dir="1" ${i === codes.length - 1 ? "disabled" : ""} title="Later">▶</button>
+          <button class="ghost" data-remove="${i}" title="Remove">✕</button>
+        </div></div>`).join("") : `<p class="muted">No codes yet. Make one above or add pictures.</p>`;
+    for (const b of $("qrList").querySelectorAll("[data-remove]")) b.addEventListener("click", () => { codes.splice(Number(b.dataset.remove), 1); renderList(); render(); });
+    for (const b of $("qrList").querySelectorAll("[data-move]")) b.addEventListener("click", () => {
+      const i = Number(b.dataset.move), j = i + Number(b.dataset.dir);
+      [codes[i], codes[j]] = [codes[j], codes[i]]; renderList(); render();
+    });
+  }
+
+  const sideMm = () => 4 * Math.pow(15, Number(val("qrSize")));     // 4–60 mm, log scale
+  const geometry = () => { try { return Editor.geometry(); } catch { return { family: "dvd", ri: 24, end: 58, imageR: 58 }; } };
+
+  // One <symbol> per code, in its own units: modules (plus quiet zone) or a unit square for pictures.
+  function symbols(prefix) {
+    const invert = $("qrInvert").checked, ink = invert ? "#fff" : "#000", paper = invert ? "#000" : "#fff";
+    const quiet = Number(val("qrQuiet"));
+    const filter = invert ? `<filter id="${prefix}inv"><feColorMatrix type="matrix" values="-1 0 0 0 1 0 -1 0 0 1 0 0 -1 0 1 0 0 0 1 0"/></filter>` : "";
+    return filter + codes.map((c, i) => {
+      if (c.kind === "img") {
+        return `<symbol id="${prefix}${i}" viewBox="0 0 1 1"><rect width="1" height="1" fill="${paper}"/>
+          <image href="${c.dataUrl}" width="1" height="1" preserveAspectRatio="xMidYMid meet"${invert ? ` filter="url(#${prefix}inv)"` : ""}/></symbol>`;
+      }
+      const n = c.modules.length + 2 * quiet;
+      let d = "";
+      c.modules.forEach((row, y) => {
+        for (let x = 0; x < row.length; x++) {
+          if (!row[x]) continue;
+          let len = 1; while (x + len < row.length && row[x + len]) len++;
+          d += `M${x + quiet} ${y + quiet}h${len}v1h${-len}z`;
+          x += len - 1;
+        }
+      });
+      return `<symbol id="${prefix}${i}" viewBox="0 0 ${n} ${n}" shape-rendering="crispEdges"><rect width="${n}" height="${n}" fill="${paper}"/><path d="${d}" fill="${ink}"/></symbol>`;
+    }).join("\n");
+  }
+
+  function placements() {
+    const copies = Number(val("qrCopies")), count = codes.length * copies;
+    const r = Number(val("qrRadius")), a0 = Number(val("qrAngle"));
+    return Array.from({ length: count }, (_, k) => {
+      const deg = a0 + (k * 360) / count, rad = (deg * Math.PI) / 180;
+      const rot = orient === "out" ? deg : orient === "in" ? deg + 180 : 0;
+      return { code: k % codes.length, x: r * Math.sin(rad), y: -r * Math.cos(rad), rot };
+    });
+  }
+
+  function body(prefix) {
+    if (!codes.length) return "";
+    const s = sideMm();
+    return `<defs>${symbols(prefix)}</defs>` + placements().map((p) =>
+      `<use href="#${prefix}${p.code}" x="${(-s / 2).toFixed(3)}" y="${(-s / 2).toFixed(3)}" width="${s.toFixed(3)}" height="${s.toFixed(3)}"
+        transform="translate(${p.x.toFixed(3)} ${p.y.toFixed(3)}) rotate(${p.rot.toFixed(3)})"/>`).join("\n");
+  }
+
+  function exportSvg() {
+    const geo = geometry(), R = geo.imageR, paper = $("qrInvert").checked ? "#000" : "#fff";
+    return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="${(2 * R).toFixed(3)}mm" height="${(2 * R).toFixed(3)}mm" viewBox="${-R} ${-R} ${2 * R} ${2 * R}">
+  <title>QR ring: ${esc(codes.map((c) => c.label).join(" | "))} (picture radius ${R.toFixed(2)} mm, ${geo.family.toUpperCase()})</title>
+  <rect x="${-R}" y="${-R}" width="${2 * R}" height="${2 * R}" fill="${paper}"/>
+  ${body("qr")}
+</svg>`;
+  }
+
+  // Checks: written ring, neighbours touching, and module size for phone cameras.
+  function checks(geo) {
+    const notes = [], s = sideMm(), r = Number(val("qrRadius")), n = codes.length * Number(val("qrCopies"));
+    if (!codes.length) return ["add a code to see the ring"];
+    let inner, outer;
+    if (orient === "up") { inner = r - s / Math.SQRT2; outer = r + s / Math.SQRT2; }
+    else { inner = r - s / 2; outer = Math.hypot(r + s / 2, s / 2); }
+    if (inner < geo.ri) notes.push(`codes reach in to ${Math.max(0, inner).toFixed(1)} mm, inside the unwritten hub (${geo.ri.toFixed(1)} mm)`);
+    if (outer > geo.end) notes.push(`codes reach out to ${outer.toFixed(1)} mm, past the written area (${geo.end.toFixed(1)} mm)`);
+    if (n > 1) {
+      // Rotated codes: half a code's angular width at its inner edge must fit in half the spacing.
+      // Upright codes: axis-aligned squares overlap when both offsets are under one side.
+      const spots = placements();
+      const overlap = orient === "up"
+        ? spots.some((p, k) => { const q = spots[(k + 1) % spots.length]; return Math.abs(p.x - q.x) < s - 1e-9 && Math.abs(p.y - q.y) < s - 1e-9; })
+        : Math.atan2(s / 2, Math.max(1e-6, r - s / 2)) > Math.PI / n + 1e-9;
+      if (overlap) notes.push("neighbouring codes overlap: use fewer copies, smaller codes or a larger distance");
+    }
+    const quiet = Number(val("qrQuiet"));
+    const gen = codes.filter((c) => c.kind === "gen");
+    if (gen.length) {
+      const module = Math.min(...gen.map((c) => s / (c.modules.length + 2 * quiet)));
+      if (module < 0.5) notes.push(`smallest module is ${module.toFixed(2)} mm: phones may struggle below about 0.5 mm`);
+    }
+    return notes;
+  }
+
+  function render() {
+    const geo = geometry(), guides = $("qrGuides").checked, paper = $("qrInvert").checked ? "#000" : "#fff";
+    const s = sideMm(), many = codes.length > 1;
+    $("qrSizeVal").textContent = `${s.toFixed(1)} mm square`;
+    $("qrRadiusVal").textContent = `${Number(val("qrRadius")).toFixed(1)} mm`;
+    $("qrAngleVal").textContent = `${val("qrAngle")}°`;
+    $("qrQuietVal").textContent = `${val("qrQuiet")} module${val("qrQuiet") === "1" ? "" : "s"}`;
+    $("qrCopiesLabel").textContent = many ? "Copies of the set" : "Copies around the disc";
+    $("qrCopiesVal").textContent = many ? `${val("qrCopies")} (${codes.length * Number(val("qrCopies"))} codes)` : val("qrCopies");
+    for (const b of $("qrOrient").querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.orient === orient));
+    const R = geo.imageR;
+    $("qrPreview").innerHTML = `
+      <circle r="${DISC_R}" fill="${guides ? "#c9ccd1" : paper}"/>
+      <clipPath id="qrClip"><circle r="${DISC_R}"/></clipPath>
+      <g clip-path="url(#qrClip)"><rect x="${-R}" y="${-R}" width="${2 * R}" height="${2 * R}" fill="${paper}"/>${body("qrp")}</g>
+      ${guides ? `<g fill="none" stroke-width="0.35">
+        <circle r="${geo.ri}" stroke="#00a3c4" stroke-dasharray="1.5 1"/><circle r="${geo.end}" stroke="#00a3c4" stroke-dasharray="1.5 1"/>
+        <circle r="${DISC_R}" stroke="#888"/></g>` : ""}
+      <circle r="${HOLE_R}" fill="#2a2c31"/>`;
+    const notes = checks(geo);
+    const gen = codes.filter((c) => c.kind === "gen"), quiet = Number(val("qrQuiet"));
+    const moduleInfo = gen.length ? ` Module size ${(s / (Math.max(...gen.map((c) => c.modules.length)) + 2 * quiet)).toFixed(2)} mm (largest code).` : "";
+    $("qrInfo").innerHTML = `Written ring ${geo.ri.toFixed(1)}–${geo.end.toFixed(1)} mm (dashed blue).${moduleInfo} `
+      + (notes.length ? `<span class="warn">Check: ${esc(notes.join("; "))}.</span>` : "Everything fits.");
+    $("qrDownload").disabled = $("qrUse").disabled = !codes.length;
+  }
+
+  async function addFiles(files) {
+    for (const file of files) {
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result); reader.onerror = () => reject(new Error(`Could not read ${file.name}.`));
+        reader.readAsDataURL(file);
+      });
+      codes.push({ kind: "img", label: file.name, dataUrl, thumb: dataUrl });
+    }
+    $("qrFiles").value = "";
+    renderList(); render();
+  }
+
+  function wire() {
+    for (const id of ["qrType", "qrLevel", "qrUrl", "qrText", "qrEmail", "qrEmailSubject", "qrEmailBody", "qrPhone",
+      "qrSmsNumber", "qrSmsBody", "qrWifiSsid", "qrWifiPass", "qrWifiSec", "qrWifiHidden"]) $(id).addEventListener("input", updateDraft);
+    $("qrAdd").addEventListener("click", () => {
+      if (!draft) return;
+      codes.push({ ...draft, thumb: thumb(draft) });
+      renderList(); render();
+      toast(`Added ${draft.label}`);
+    });
+    $("qrFiles").addEventListener("change", guard(() => addFiles([...$("qrFiles").files])));
+    for (const id of ["qrCopies", "qrSize", "qrRadius", "qrAngle", "qrQuiet", "qrInvert", "qrGuides"]) $(id).addEventListener("input", render);
+    for (const b of $("qrOrient").querySelectorAll("button")) b.addEventListener("click", () => { orient = b.dataset.orient; render(); });
+    $("qrDownload").addEventListener("click", guard(() => downloadSvg(exportSvg(), val("qrName") || "qr-ring")));
+    $("qrUse").addEventListener("click", guard(() => svgAsDiscPicture(exportSvg(), val("qrName") || "qr-ring")));
+    updateDraft(); renderList(); render();
   }
   return { wire, render };
 })();
@@ -2219,6 +2467,7 @@ async function createCalibration() {
 function wire() {
   PitchPanel.wire();
   TextRing.wire();
+  QrRing.wire();
   for (const button of document.querySelectorAll("#tabs button")) button.addEventListener("click", () => showTab(button.dataset.tab));
   $("checkMedia").addEventListener("click", guard(checkMedia));
   $("ejectBtn").addEventListener("click", guard(() => api("POST", "eject", { device: $("deviceSelect").value })));

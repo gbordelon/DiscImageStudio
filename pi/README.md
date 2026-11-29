@@ -109,6 +109,22 @@ The **Text ring** tab sets text on circles around the hub and makes an SVG.
 * Fonts named in a downloaded SVG come from the device that opens it; use an added font file if the SVG will be
   used elsewhere.
 
+### QR ring
+
+The **QR ring** tab spaces square QR codes evenly around the hub.
+
+* **Make a QR code**: Website, Text, Email (address, subject, message), Phone call, Text message (SMS) or
+  Wi-Fi network (name, password, security, hidden), with error correction L, M, Q or H. The built-in encoder
+  (`static/qr.js`, byte mode, UTF-8, versions 1–40) shows the version and module count; **Add to ring**.
+* **Or add QR images**: pictures of existing codes (PNG, JPEG, GIF, SVG), each fitted into a square.
+* One code is repeated around the disc (**Copies around the disc**); several codes take turns, and
+  **Copies of the set** repeats the whole set. Codes stay square. Orientation: tops toward the rim, toward
+  the centre, or all upright. Size, distance from centre, first-code angle, quiet zone (for generated codes)
+  and light-on-dark.
+* The preview warns when codes leave the written ring, overlap their neighbours, or have modules under about
+  0.5 mm. **Download SVG** / **Use as disc picture** work as for the text ring.
+* Scan-test a burned disc with a few phones before making a batch; glare and contrast vary by media and drive.
+
 ### Track spacing and the twist preview
 
 The engine stores the spiral's track-spacing shape as three tiny coefficients,

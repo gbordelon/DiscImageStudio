@@ -118,3 +118,19 @@ table.edges { margin: 8px 0; max-width: 560px; } table.edges th { font-weight: 5
 #trPreviewBox { max-width: 520px; margin: 0 auto; }
 #trPreview { display: block; width: 100%; height: auto; border-radius: 50%; }
 #trOrient { margin: 4px 0 8px; }
+
+/* QR ring */
+#qrRingBox { max-width: 520px; margin: 0 auto; }
+#qrPreview { display: block; width: 100%; height: auto; border-radius: 50%; }
+#qrFields textarea { width: 100%; font: inherit; margin-top: 3px; }
+#qrFields [data-for] { display: none; }
+#qrFields [data-for].on { display: block; }
+.qrMake { display: flex; gap: 14px; align-items: center; margin: 8px 0; }
+#qrPreviewCode { width: 150px; height: 150px; background: #fff; border: 1px solid var(--line); image-rendering: pixelated; }
+.qrList { display: flex; flex-wrap: wrap; gap: 10px; }
+.qrItem { width: 120px; font-size: 12px; border: 1px solid var(--line); border-radius: 8px; padding: 6px; background: var(--bg); }
+.qrItem img { width: 100%; aspect-ratio: 1; object-fit: contain; background: #fff; display: block; }
+.qrItem .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 4px 0; }
+.qrItem .row { margin: 0; gap: 4px; }
+.qrItem button { padding: 2px 8px; }
+#qrOrient { margin: 4px 0 8px; flex-wrap: wrap; }

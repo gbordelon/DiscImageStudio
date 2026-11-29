@@ -14,6 +14,7 @@
     <button data-tab="burn" class="active">Burn</button>
     <button data-tab="generate">Generate</button>
     <button data-tab="text">Text ring</button>
+    <button data-tab="qr">QR ring</button>
     <button data-tab="calibrate">Calibrate</button>
     <button data-tab="files">Files &amp; presets</button>
   </nav>
@@ -389,6 +390,87 @@
     </div>
   </section>
 
+  <!-- ============================================================ QR RING -->
+  <section id="tab-qr" class="tab hidden">
+    <div class="grid2">
+      <div class="card">
+        <h2>Make a QR code</h2>
+        <div class="row">
+          <label>Type <select id="qrType">
+            <option value="url">Website</option><option value="text">Text</option><option value="email">Email</option>
+            <option value="phone">Phone call</option><option value="sms">Text message (SMS)</option><option value="wifi">Wi-Fi network</option>
+          </select></label>
+          <label>Error correction <select id="qrLevel">
+            <option value="L">L: recovers ~7% damage</option><option value="M" selected>M: ~15%</option>
+            <option value="Q">Q: ~25%</option><option value="H">H: ~30%</option>
+          </select></label>
+        </div>
+        <div id="qrFields">
+          <div data-for="url"><label>Web address <input id="qrUrl" value="https://example.com" autocomplete="off"></label></div>
+          <div data-for="text"><label>Text <textarea id="qrText" rows="3"></textarea></label></div>
+          <div data-for="email">
+            <label>Email address <input id="qrEmail" type="email" autocomplete="off"></label>
+            <label>Subject <input id="qrEmailSubject"></label>
+            <label>Message <textarea id="qrEmailBody" rows="2"></textarea></label>
+          </div>
+          <div data-for="phone"><label>Phone number <input id="qrPhone" type="tel" placeholder="+1 555 123 4567"></label></div>
+          <div data-for="sms">
+            <label>Phone number <input id="qrSmsNumber" type="tel"></label>
+            <label>Message <textarea id="qrSmsBody" rows="2"></textarea></label>
+          </div>
+          <div data-for="wifi">
+            <label>Network name (SSID) <input id="qrWifiSsid" autocomplete="off"></label>
+            <label>Password <input id="qrWifiPass" autocomplete="off"></label>
+            <div class="row">
+              <label>Security <select id="qrWifiSec"><option value="WPA">WPA / WPA2 / WPA3</option><option value="WEP">WEP</option><option value="nopass">None (open)</option></select></label>
+              <label class="check"><input type="checkbox" id="qrWifiHidden"> Hidden network</label>
+            </div>
+          </div>
+        </div>
+        <div class="qrMake">
+          <canvas id="qrPreviewCode" width="180" height="180"></canvas>
+          <div>
+            <p id="qrCodeInfo" class="muted"></p>
+            <button id="qrAdd" class="primary">Add to ring</button>
+          </div>
+        </div>
+        <p class="muted">Higher error correction makes a bigger, denser code that still scans with more of it scratched, smudged or in glare.</p>
+        <h3>Or add QR images</h3>
+        <label>QR code pictures <input type="file" id="qrFiles" multiple accept="image/png,image/jpeg,image/gif,image/svg+xml"></label>
+        <p class="muted">Each picture is fitted into a square. Include the white margin around the code (its quiet zone).</p>
+        <h3>Codes in the ring</h3>
+        <div id="qrList" class="qrList"></div>
+      </div>
+      <div class="card">
+        <h2>Ring</h2>
+        <div id="qrRingBox"><svg id="qrPreview" viewBox="-62 -62 124 124" role="img" aria-label="Disc preview"></svg></div>
+        <p class="muted" id="qrInfo"></p>
+        <label><span id="qrCopiesLabel">Copies around the disc</span> <span id="qrCopiesVal"></span><input type="range" id="qrCopies" min="1" max="24" step="1" value="6"></label>
+        <h3>Orientation</h3>
+        <div class="seg" role="group" aria-label="Orientation" id="qrOrient">
+          <button data-orient="out" aria-pressed="true">Tops toward the rim</button>
+          <button data-orient="in" aria-pressed="false">Tops toward the centre</button>
+          <button data-orient="up" aria-pressed="false">All upright</button>
+        </div>
+        <label>Size (zoom) <span id="qrSizeVal"></span><input type="range" id="qrSize" min="0" max="1" step="0.001" value="0.55"></label>
+        <label>Distance from centre <span id="qrRadiusVal"></span><input type="range" id="qrRadius" min="10" max="60" step="0.1" value="42"></label>
+        <label>First code at <span id="qrAngleVal"></span><input type="range" id="qrAngle" min="-180" max="180" step="1" value="0"></label>
+        <label>Quiet zone (generated codes) <span id="qrQuietVal"></span><input type="range" id="qrQuiet" min="0" max="4" step="1" value="2"></label>
+        <div class="row">
+          <label class="check"><input type="checkbox" id="qrInvert"> Light code on dark</label>
+          <label class="check"><input type="checkbox" id="qrGuides" checked> Show disc guides</label>
+        </div>
+        <div class="row">
+          <button id="qrDownload">Download SVG</button>
+          <label>Name <input id="qrName" value="qr-ring" size="14"></label>
+          <button id="qrUse" class="primary">Use as disc picture</button>
+        </div>
+        <p class="muted">Codes stay square and are spaced evenly. With several codes they take turns around the disc; “copies” repeats the whole set.
+          The SVG is sized for the disc settings on the Generate tab. Scan-test the burned disc with a few phones before making a batch.</p>
+      </div>
+    </div>
+  </section>
+
   <!-- ============================================================ FILES -->
   <section id="tab-files" class="tab hidden">
     <div class="grid2">
@@ -423,6 +505,7 @@
 </main>
 
 <div id="toast" class="hidden"></div>
+<script src="qr.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
