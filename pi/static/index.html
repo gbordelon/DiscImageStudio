@@ -398,7 +398,7 @@
         <div class="row">
           <label>Type <select id="qrType">
             <option value="url">Website</option><option value="text">Text</option><option value="email">Email</option>
-            <option value="phone">Phone call</option><option value="sms">Text message (SMS)</option><option value="wifi">Wi-Fi network</option>
+            <option value="vcard">Contact card (vCard)</option><option value="sms">Text message (SMS)</option><option value="wifi">Wi-Fi network</option>
           </select></label>
           <label>Error correction <select id="qrLevel">
             <option value="L">L: recovers ~7% damage</option><option value="M" selected>M: ~15%</option>
@@ -413,7 +413,32 @@
             <label>Subject <input id="qrEmailSubject"></label>
             <label>Message <textarea id="qrEmailBody" rows="2"></textarea></label>
           </div>
-          <div data-for="phone"><label>Phone number <input id="qrPhone" type="tel" placeholder="+1 555 123 4567"></label></div>
+          <div data-for="vcard">
+            <div class="row">
+              <label>First name <input id="vcFirst" autocomplete="off"></label>
+              <label>Last name <input id="vcLast" autocomplete="off"></label>
+            </div>
+            <div class="row">
+              <label>Company <input id="vcOrg" autocomplete="off"></label>
+              <label>Job title <input id="vcTitle" autocomplete="off"></label>
+            </div>
+            <div class="row">
+              <label>Phone <input id="vcPhone" type="tel" placeholder="+1 555 123 4567"></label>
+              <label>Email <input id="vcEmail" type="email" autocomplete="off"></label>
+            </div>
+            <label>Website <input id="vcUrl" autocomplete="off"></label>
+            <label>Street address <input id="vcStreet" autocomplete="off"></label>
+            <div class="row">
+              <label>City <input id="vcCity" size="12" autocomplete="off"></label>
+              <label>State / region <input id="vcRegion" size="8" autocomplete="off"></label>
+              <label>Postal code <input id="vcPostal" size="8" autocomplete="off"></label>
+              <label>Country <input id="vcCountry" size="10" autocomplete="off"></label>
+            </div>
+            <label>LinkedIn <input id="vcLinkedin" placeholder="https://www.linkedin.com/in/…" autocomplete="off"></label>
+            <label>GitHub <input id="vcGithub" placeholder="https://github.com/…" autocomplete="off"></label>
+            <label>GitLab <input id="vcGitlab" placeholder="https://gitlab.com/…" autocomplete="off"></label>
+            <p class="muted">Leave out what you don't need: every field makes the code denser.</p>
+          </div>
           <div data-for="sms">
             <label>Phone number <input id="qrSmsNumber" type="tel"></label>
             <label>Message <textarea id="qrSmsBody" rows="2"></textarea></label>
@@ -452,8 +477,9 @@
           <button data-orient="in" aria-pressed="false">Tops toward the centre</button>
           <button data-orient="up" aria-pressed="false">All upright</button>
         </div>
-        <label>Size (zoom) <span id="qrSizeVal"></span><input type="range" id="qrSize" min="0" max="1" step="0.001" value="0.55"></label>
-        <label>Distance from centre <span id="qrRadiusVal"></span><input type="range" id="qrRadius" min="10" max="60" step="0.1" value="42"></label>
+        <label class="check"><input type="checkbox" id="qrFill" checked> Fill the ring: largest codes that fit without overlapping</label>
+        <label>Size (zoom) <span id="qrSizeVal"></span><input type="range" id="qrSize" min="0" max="1" step="any" value="0.55"></label>
+        <label>Distance from centre <span id="qrRadiusVal"></span><input type="range" id="qrRadius" min="10" max="60" step="any" value="42"></label>
         <label>First code at <span id="qrAngleVal"></span><input type="range" id="qrAngle" min="-180" max="180" step="1" value="0"></label>
         <label>Quiet zone (generated codes) <span id="qrQuietVal"></span><input type="range" id="qrQuiet" min="0" max="4" step="1" value="2"></label>
         <div class="row">

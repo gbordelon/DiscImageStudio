@@ -1297,11 +1297,7 @@ const QrRing = (() => {
           .map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&");
         return `mailto:${to}${q ? `?${q}` : ""}`;
       }
-      case "phone": {
-        const n = val("qrPhone").replace(/[^\d+*#]/g, "");
-        if (!n) throw new Error("Enter a phone number.");
-        return `tel:${n}`;
-      }
+      case "vcard": return vcard();
       case "sms": {
         const n = val("qrSmsNumber").replace(/[^\d+*#]/g, "");
         if (!n) throw new Error("Enter a phone number.");
@@ -1315,9 +1311,34 @@ const QrRing = (() => {
     }
     throw new Error("Unknown type.");
   }
+  // vCard 3.0 (RFC 2426): widely read by iOS and Android camera apps. Profile links are extra
+  // URL lines, which both platforms import; text values escape backslash, comma, semicolon, newline.
+  function vcard() {
+    const v = (id) => val(id).trim();
+    const e = (t) => t.replace(/\\/g, "\\\\").replace(/([,;])/g, "\\$1").replace(/\r?\n/g, "\\n");
+    const link = (t) => (!t ? "" : /^[a-z][a-z0-9+.-]*:/i.test(t) ? t : `https://${t}`);
+    const first = v("vcFirst"), last = v("vcLast"), org = v("vcOrg");
+    const full = [first, last].filter(Boolean).join(" ") || org;
+    if (!full) throw new Error("Enter a name or a company.");
+    const lines = ["BEGIN:VCARD", "VERSION:3.0", `N:${e(last)};${e(first)};;;`, `FN:${e(full)}`];
+    if (org) lines.push(`ORG:${e(org)}`);
+    if (v("vcTitle")) lines.push(`TITLE:${e(v("vcTitle"))}`);
+    if (v("vcPhone")) lines.push(`TEL;TYPE=CELL:${v("vcPhone").replace(/[^\d+*#() -]/g, "")}`);
+    if (v("vcEmail")) lines.push(`EMAIL;TYPE=INTERNET:${v("vcEmail")}`);
+    if (v("vcUrl")) lines.push(`URL:${link(v("vcUrl"))}`);
+    const adr = [v("vcStreet"), v("vcCity"), v("vcRegion"), v("vcPostal"), v("vcCountry")];
+    if (adr.some(Boolean)) lines.push(`ADR;TYPE=WORK:;;${adr.map(e).join(";")}`);
+    for (const [id, kind] of [["vcLinkedin", "LinkedIn"], ["vcGithub", "GitHub"], ["vcGitlab", "GitLab"]]) {
+      if (v(id)) lines.push(`URL;TYPE=${kind}:${link(v(id))}`);
+    }
+    lines.push("END:VCARD");
+    return lines.join("\r\n");
+  }
+
   function labelFor(type, text) {
-    const names = { url: "Website", text: "Text", email: "Email", phone: "Phone", sms: "SMS", wifi: "Wi-Fi" };
-    const shown = type === "wifi" ? val("qrWifiSsid") : type === "email" ? val("qrEmail") : type === "phone" ? val("qrPhone")
+    const names = { url: "Website", text: "Text", email: "Email", vcard: "Contact", sms: "SMS", wifi: "Wi-Fi" };
+    const contact = [val("vcFirst"), val("vcLast")].map((t) => t.trim()).filter(Boolean).join(" ") || val("vcOrg");
+    const shown = type === "wifi" ? val("qrWifiSsid") : type === "email" ? val("qrEmail") : type === "vcard" ? contact
       : type === "sms" ? val("qrSmsNumber") : text;
     return `${names[type]}: ${shown}`;
   }
@@ -1373,6 +1394,55 @@ const QrRing = (() => {
   }
 
   const sideMm = () => 4 * Math.pow(15, Number(val("qrSize")));     // 4–60 mm, log scale
+  const setSide = (s) => { $("qrSize").value = String(Math.min(1, Math.max(0, Math.log(s / 4) / Math.log(15)))); };
+
+  // Largest square side (and the distance from the centre that allows it) for the current count,
+  // orientation and first-code angle, keeping GAP between neighbours and EDGE inside the written ring.
+  const GAP = 1, EDGE = 0.5;
+  function fitRing(geo) {
+    const n = codes.length * Number(val("qrCopies"));
+    if (!n) return null;
+    const rIn = geo.ri + EDGE, rOut = geo.end - EDGE, a0 = (Number(val("qrAngle")) * Math.PI) / 180;
+    // Radially turned squares: the inner edge faces the hub, the outer corners are farthest out, and
+    // neighbours first touch at their inner corners. Each gives a bound on the distance r.
+    const radialRange = (s) => {
+      let low = rIn + s / 2;
+      if (n > 1) low = Math.max(low, s / 2 + (s / 2 + GAP / 2) / Math.tan(Math.PI / n));
+      const reach = rOut * rOut - (s / 2) * (s / 2);
+      const high = reach > 0 ? Math.sqrt(reach) - s / 2 : -Infinity;
+      return low <= high ? [low, high] : null;
+    };
+    // Upright squares: check every code's nearest edge, farthest corner and every pair.
+    const uprightOk = (s, r) => {
+      const pts = Array.from({ length: n }, (_, k) => {
+        const t = a0 + (2 * Math.PI * k) / n;
+        return [r * Math.sin(t), -r * Math.cos(t)];
+      });
+      for (const [x, y] of pts) {
+        if (Math.hypot(Math.max(Math.abs(x) - s / 2, 0), Math.max(Math.abs(y) - s / 2, 0)) < rIn) return false;
+        if (Math.hypot(Math.abs(x) + s / 2, Math.abs(y) + s / 2) > rOut) return false;
+      }
+      for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
+        if (Math.abs(pts[i][0] - pts[j][0]) < s + GAP && Math.abs(pts[i][1] - pts[j][1]) < s + GAP) return false;
+      }
+      return true;
+    };
+    const uprightR = (s) => {
+      for (let r = rIn; r <= rOut; r += 0.1) if (uprightOk(s, r)) return r;
+      return null;
+    };
+    let lo = 0, hi = 2 * rOut, best = null;
+    for (let i = 0; i < 40; i++) {
+      const s = (lo + hi) / 2;
+      const r = orient === "up" ? uprightR(s) : radialRange(s)?.[0];
+      if (r != null) { lo = s; best = { s, r }; } else hi = s;
+    }
+    if (best && orient !== "up") {
+      const [low, high] = radialRange(best.s);
+      best.r = (low + high) / 2;
+    }
+    return best;
+  }
   const geometry = () => { try { return Editor.geometry(); } catch { return { family: "dvd", ri: 24, end: 58, imageR: 58 }; } };
 
   // One <symbol> per code, in its own units: modules (plus quiet zone) or a unit square for pictures.
@@ -1456,6 +1526,12 @@ const QrRing = (() => {
 
   function render() {
     const geo = geometry(), guides = $("qrGuides").checked, paper = $("qrInvert").checked ? "#000" : "#fff";
+    const fill = $("qrFill").checked;
+    $("qrSize").disabled = $("qrRadius").disabled = fill;
+    if (fill) {
+      const fit = fitRing(geo);
+      if (fit) { setSide(Math.max(4, fit.s)); $("qrRadius").value = String(Math.min(60, Math.max(10, fit.r))); }
+    }
     const s = sideMm(), many = codes.length > 1;
     $("qrSizeVal").textContent = `${s.toFixed(1)} mm square`;
     $("qrRadiusVal").textContent = `${Number(val("qrRadius")).toFixed(1)} mm`;
@@ -1495,8 +1571,9 @@ const QrRing = (() => {
   }
 
   function wire() {
-    for (const id of ["qrType", "qrLevel", "qrUrl", "qrText", "qrEmail", "qrEmailSubject", "qrEmailBody", "qrPhone",
+    for (const id of ["qrType", "qrLevel", "qrUrl", "qrText", "qrEmail", "qrEmailSubject", "qrEmailBody",
       "qrSmsNumber", "qrSmsBody", "qrWifiSsid", "qrWifiPass", "qrWifiSec", "qrWifiHidden"]) $(id).addEventListener("input", updateDraft);
+    for (const input of $("qrFields").querySelectorAll("[data-for=vcard] input")) input.addEventListener("input", updateDraft);
     $("qrAdd").addEventListener("click", () => {
       if (!draft) return;
       codes.push({ ...draft, thumb: thumb(draft) });
@@ -1504,7 +1581,7 @@ const QrRing = (() => {
       toast(`Added ${draft.label}`);
     });
     $("qrFiles").addEventListener("change", guard(() => addFiles([...$("qrFiles").files])));
-    for (const id of ["qrCopies", "qrSize", "qrRadius", "qrAngle", "qrQuiet", "qrInvert", "qrGuides"]) $(id).addEventListener("input", render);
+    for (const id of ["qrCopies", "qrSize", "qrRadius", "qrAngle", "qrQuiet", "qrInvert", "qrGuides", "qrFill"]) $(id).addEventListener("input", render);
     for (const b of $("qrOrient").querySelectorAll("button")) b.addEventListener("click", () => { orient = b.dataset.orient; render(); });
     $("qrDownload").addEventListener("click", guard(() => downloadSvg(exportSvg(), val("qrName") || "qr-ring")));
     $("qrUse").addEventListener("click", guard(() => svgAsDiscPicture(exportSvg(), val("qrName") || "qr-ring")));

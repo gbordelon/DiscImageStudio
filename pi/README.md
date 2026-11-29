@@ -113,13 +113,16 @@ The **Text ring** tab sets text on circles around the hub and makes an SVG.
 
 The **QR ring** tab spaces square QR codes evenly around the hub.
 
-* **Make a QR code**: Website, Text, Email (address, subject, message), Phone call, Text message (SMS) or
+* **Make a QR code**: Website, Text, Email (address, subject, message), Contact card (vCard 3.0: name, company,
+  job title, phone, email, website, mailing address, LinkedIn/GitHub/GitLab links), Text message (SMS) or
   Wi-Fi network (name, password, security, hidden), with error correction L, M, Q or H. The built-in encoder
   (`static/qr.js`, byte mode, UTF-8, versions 1–40) shows the version and module count; **Add to ring**.
 * **Or add QR images**: pictures of existing codes (PNG, JPEG, GIF, SVG), each fitted into a square.
 * One code is repeated around the disc (**Copies around the disc**); several codes take turns, and
   **Copies of the set** repeats the whole set. Codes stay square. Orientation: tops toward the rim, toward
-  the centre, or all upright. Size, distance from centre, first-code angle, quiet zone (for generated codes)
+  the centre, or all upright. **Fill the ring** (on by default) picks the largest square size and the distance
+  from the centre that fit the written ring without overlapping (1 mm between codes, 0.5 mm from the ring's
+  edges); untick it to set size and distance by hand. Also first-code angle, quiet zone (for generated codes)
   and light-on-dark.
 * The preview warns when codes leave the written ring, overlap their neighbours, or have modules under about
   0.5 mm. **Download SVG** / **Use as disc picture** work as for the text ring.
