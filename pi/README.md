@@ -92,6 +92,23 @@ Options: `--device /dev/sr0`, `--backend growisofs|cdrskin`, `--token …`, `--h
 Hybrid discs (files plus picture): copy a folder into `<work>/data/<name>` and choose
 *Files + picture*.
 
+### Text ring
+
+The **Text ring** tab sets text on circles around the hub and makes an SVG.
+
+* Each line of text becomes its own ring. Choose a font (fonts found on this device, or **Add a font file**:
+  .ttf, .otf, .woff, .woff2, which is embedded in the SVG so it renders the same anywhere), weight and italic.
+* **Orientation**: *Tops toward the rim* (reads along the top of the disc) or *Tops toward the centre*
+  (reads along the bottom). **Size (zoom)** sets the letter height (2–40 mm), **Distance from centre** the
+  middle of the text block, **Text centred at** turns it around the disc; letter and line spacing, an option to
+  spread each line around the whole circle, and white-on-black.
+* The preview shows the written ring (dashed) and warns when text leaves it or a line overlaps itself.
+* **Download SVG** saves the artwork only (no guides), sized like an editor picture for the disc settings on the
+  Generate tab (±outer radius for DVD; ±end of the written area for CD). **Use as disc picture** saves a 2048 px PNG
+  and opens it in the editor; keep zoom at 100% and the layout on Single so the text stays where it was set.
+* Fonts named in a downloaded SVG come from the device that opens it; use an added font file if the SVG will be
+  used elsewhere.
+
 ### Track spacing and the twist preview
 
 The engine stores the spiral's track-spacing shape as three tiny coefficients,

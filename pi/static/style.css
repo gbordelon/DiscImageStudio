@@ -112,3 +112,9 @@ table.edges { margin: 8px 0; max-width: 560px; } table.edges th { font-weight: 5
 .sliderRow { display: flex; gap: 8px; align-items: center; }
 .sliderRow input[type=range] { flex: 1; }
 .sliderRow output { font-variant-numeric: tabular-nums; min-width: 12ch; text-align: right; }
+
+/* text ring */
+#trText { width: 100%; font: inherit; font-size: 15px; margin-top: 3px; }
+#trPreviewBox { max-width: 520px; margin: 0 auto; }
+#trPreview { display: block; width: 100%; height: auto; border-radius: 50%; }
+#trOrient { margin: 4px 0 8px; }

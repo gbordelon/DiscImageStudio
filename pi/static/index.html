@@ -13,6 +13,7 @@
   <nav id="tabs">
     <button data-tab="burn" class="active">Burn</button>
     <button data-tab="generate">Generate</button>
+    <button data-tab="text">Text ring</button>
     <button data-tab="calibrate">Calibrate</button>
     <button data-tab="files">Files &amp; presets</button>
   </nav>
@@ -334,6 +335,56 @@
           </div>
           <button id="presetSaveBtn" class="primary">Save preset</button>
         </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================================================ TEXT RING -->
+  <section id="tab-text" class="tab hidden">
+    <div class="grid2">
+      <div class="card">
+        <h2>Text around the hole</h2>
+        <label>Text <span class="muted">(each line becomes its own ring)</span>
+          <textarea id="trText" rows="3">DISC IMAGE STUDIO</textarea></label>
+        <div class="row">
+          <label>Font <select id="trFont"></select></label>
+          <label>Weight <select id="trWeight"><option value="400">Regular</option><option value="700" selected>Bold</option></select></label>
+          <label class="check"><input type="checkbox" id="trItalic"> Italic</label>
+        </div>
+        <div class="row">
+          <label>Add a font file <input type="file" id="trFontFile" accept=".ttf,.otf,.woff,.woff2,font/*"></label>
+        </div>
+        <p class="muted">Fonts from this device, plus any font file you add. An added font is embedded in the SVG, so it looks the same everywhere.</p>
+        <h3>Orientation</h3>
+        <div class="seg" role="group" aria-label="Orientation" id="trOrient">
+          <button data-orient="out" aria-pressed="true">Tops toward the rim</button>
+          <button data-orient="in" aria-pressed="false">Tops toward the centre</button>
+        </div>
+        <label>Size (zoom) <span id="trSizeVal"></span><input type="range" id="trSize" min="0" max="1" step="0.001" value="0.45"></label>
+        <label>Distance from centre <span id="trRadiusVal"></span><input type="range" id="trRadius" min="8" max="60" step="0.1" value="40"></label>
+        <label>Text centred at <span id="trAngleVal"></span><input type="range" id="trAngle" min="-180" max="180" step="1" value="0"></label>
+        <label>Letter spacing <span id="trSpacingVal"></span><input type="range" id="trSpacing" min="-0.1" max="1" step="0.01" value="0.05"></label>
+        <label>Line spacing <span id="trLineVal"></span><input type="range" id="trLine" min="0.8" max="2" step="0.05" value="1.15"></label>
+        <div class="row">
+          <label class="check"><input type="checkbox" id="trFull"> Spread each line around the whole circle</label>
+          <label class="check"><input type="checkbox" id="trInvert"> White text on black</label>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Preview</h2>
+        <div id="trPreviewBox"><svg id="trPreview" viewBox="-62 -62 124 124" role="img" aria-label="Disc preview"></svg></div>
+        <p class="muted" id="trInfo"></p>
+        <div class="row">
+          <label class="check"><input type="checkbox" id="trGuides" checked> Show disc guides</label>
+        </div>
+        <div class="row">
+          <button id="trDownload">Download SVG</button>
+          <label>Name <input id="trName" value="text-ring" size="14"></label>
+          <button id="trUse" class="primary">Use as disc picture</button>
+        </div>
+        <p class="muted">The SVG is sized for the disc settings on the Generate tab (DVD: the outer radius; CD: where the written area ends),
+          so the text lands where the preview shows. Guides are not part of the SVG. <b>Use as disc picture</b> saves a 2048 px PNG
+          and opens it in the Generate tab's editor.</p>
       </div>
     </div>
   </section>

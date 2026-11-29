@@ -175,6 +175,7 @@ function showTab(name) {
   for (const button of document.querySelectorAll("#tabs button")) button.classList.toggle("active", button.dataset.tab === name);
   for (const tab of document.querySelectorAll(".tab")) tab.classList.toggle("hidden", tab.id !== "tab-" + name);
   if (name === "calibrate") requestAnimationFrame(() => Calib.resize());
+  if (name === "text") TextRing.render();
 }
 
 async function refreshStatus() {
@@ -971,7 +972,7 @@ const Editor = (() => {
   $("genGeometry").addEventListener("input", schedule);
   window.addEventListener("resize", schedule);
 
-  return { load: (n) => load(n, true), restore, refresh: schedule, discs, state: () => st, shapeLabel };
+  return { load: (n) => load(n, true), restore, refresh: schedule, discs, state: () => st, shapeLabel, geometry };
 })();
 
 // ------------------------------------------------------------------ layout output panel
@@ -1086,6 +1087,182 @@ const Layouts = (() => {
   }));
 
   return { refresh, render };
+})();
+
+// ------------------------------------------------------------------ text ring
+// Text set on circles around the hub. Each line is a ring; the SVG is sized like an editor
+// picture (±imageR mm around the disc centre), so it can go straight to the Generate tab.
+const TextRing = (() => {
+  const FONTS = [
+    ["Sans-serif (device default)", "sans-serif"], ["Serif (device default)", "serif"], ["Monospace (device default)", "monospace"],
+    ["Arial", "Arial"], ["Helvetica", "Helvetica"], ["Helvetica Neue", "Helvetica Neue"], ["Verdana", "Verdana"],
+    ["Trebuchet MS", "Trebuchet MS"], ["Gill Sans", "Gill Sans"], ["Futura", "Futura"], ["Avenir", "Avenir"],
+    ["Optima", "Optima"], ["Georgia", "Georgia"], ["Times New Roman", "Times New Roman"], ["Palatino", "Palatino"],
+    ["Garamond", "Garamond"], ["Baskerville", "Baskerville"], ["Didot", "Didot"], ["Courier New", "Courier New"],
+    ["Impact", "Impact"], ["Copperplate", "Copperplate"], ["Rockwell", "Rockwell"], ["Brush Script MT", "Brush Script MT"],
+    ["Comic Sans MS", "Comic Sans MS"], ["Papyrus", "Papyrus"], ["DejaVu Sans", "DejaVu Sans"], ["DejaVu Serif", "DejaVu Serif"],
+    ["Liberation Sans", "Liberation Sans"], ["Liberation Serif", "Liberation Serif"], ["Noto Sans", "Noto Sans"],
+    ["Noto Serif", "Noto Serif"], ["Ubuntu", "Ubuntu"], ["Roboto", "Roboto"],
+  ];
+  const added = new Map();   // family -> { dataUrl, format }
+  let orient = "out";
+  const DISC_R = 60, HOLE_R = 7.5;
+
+  // A named font is on this device if text in it measures differently from both fallbacks.
+  function installed(family) {
+    if (["sans-serif", "serif", "monospace"].includes(family)) return true;
+    const ctx = document.createElement("canvas").getContext("2d"), sample = "mmmmmmmmmmlli WQ@#0123";
+    return ["monospace", "serif"].some((base) => {
+      ctx.font = `72px ${base}`; const a = ctx.measureText(sample).width;
+      ctx.font = `72px "${family}", ${base}`; return Math.abs(ctx.measureText(sample).width - a) > 0.5;
+    });
+  }
+
+  function fillFonts(select) {
+    const keep = $("trFont").value;
+    const options = [...added.keys()].map((f) => `<option value="${esc(f)}">${esc(f)} (added)</option>`)
+      + FONTS.filter(([, f]) => installed(f)).map(([label, f]) => `<option value="${esc(f)}">${esc(label)}</option>`).join("");
+    $("trFont").innerHTML = options;
+    if (select) $("trFont").value = select; else if (keep) $("trFont").value = keep;
+  }
+
+  const sizeMm = () => 2 * Math.pow(20, Number($("trSize").value));   // 2–40 mm, log scale
+  const fontCss = (f) => (["sans-serif", "serif", "monospace"].includes(f) ? f : `'${f.replace(/'/g, "")}', sans-serif`);
+
+  function geometry() {
+    try { return Editor.geometry(); } catch { return { family: "dvd", ri: 24, end: 58, imageR: 58 }; }
+  }
+
+  // Ring path for one line. "out": clockwise from the bottom, so the middle (50%) is at the top
+  // and letters stand with their tops toward the rim. "in": anticlockwise from the top, middle at
+  // the bottom, tops toward the centre. Either reads left to right at its middle.
+  function ringPath(r) {
+    return orient === "out"
+      ? `M 0 ${r} A ${r} ${r} 0 1 1 0 ${-r} A ${r} ${r} 0 1 1 0 ${r}`
+      : `M 0 ${-r} A ${r} ${r} 0 1 0 0 ${r} A ${r} ${r} 0 1 0 0 ${-r}`;
+  }
+
+  function lines() {
+    const size = sizeMm(), lineH = size * Number($("trLine").value), center = Number($("trRadius").value);
+    const text = $("trText").value.split(/\r?\n/).map((t) => t.trim()).filter(Boolean);
+    // Later lines sit "below" earlier ones as you read: inward for tops-to-rim, outward for tops-to-centre.
+    const down = orient === "out" ? -1 : 1;
+    return text.map((t, i) => ({ text: t, r: center + down * (i - (text.length - 1) / 2) * lineH }));
+  }
+
+  function svgBody(idPrefix) {
+    const size = sizeMm(), family = $("trFont").value, ink = $("trInvert").checked ? "#fff" : "#000";
+    const spacing = Number($("trSpacing").value), full = $("trFull").checked;
+    const parts = lines().filter((l) => l.r > 0.5).map((l, i) => {
+      const id = `${idPrefix}${i}`, length = 2 * Math.PI * l.r;
+      return `<path id="${id}" d="${ringPath(l.r)}" fill="none"/>
+    <text font-family="${esc(fontCss(family))}" font-size="${size.toFixed(3)}" font-weight="${$("trWeight").value}"
+          font-style="${$("trItalic").checked ? "italic" : "normal"}" letter-spacing="${(spacing * size).toFixed(3)}" fill="${ink}"
+          dominant-baseline="central"><textPath href="#${id}" startOffset="50%" text-anchor="middle"${full
+            ? ` textLength="${(length * 0.985).toFixed(3)}" lengthAdjust="spacing"` : ""}>${esc(l.text)}</textPath></text>`;
+    });
+    return `<g transform="rotate(${Number($("trAngle").value)})">${parts.join("\n    ")}</g>`;
+  }
+
+  function fontStyle() {
+    const family = $("trFont").value, font = added.get(family);
+    return font ? `<defs><style>@font-face { font-family: '${family}'; src: url(${font.dataUrl}) format('${font.format}'); }</style></defs>` : "";
+  }
+
+  function exportSvg() {
+    const R = geometry().imageR, bg = $("trInvert").checked ? "#000" : "#fff";
+    return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="${(2 * R).toFixed(3)}mm" height="${(2 * R).toFixed(3)}mm" viewBox="${-R} ${-R} ${2 * R} ${2 * R}">
+  <title>${esc($("trText").value.replace(/\s+/g, " ").trim())}: text ring for a ${geometry().family.toUpperCase()} (picture radius ${R.toFixed(2)} mm)</title>
+  ${fontStyle()}
+  <rect x="${-R}" y="${-R}" width="${2 * R}" height="${2 * R}" fill="${bg}"/>
+  ${svgBody("ring")}
+</svg>`;
+  }
+
+  function render() {
+    const geo = geometry(), R = geo.imageR, bg = $("trInvert").checked ? "#000" : "#fff";
+    const guides = $("trGuides").checked;
+    const size = sizeMm();
+    $("trSizeVal").textContent = `${size.toFixed(1)} mm`;
+    $("trRadiusVal").textContent = `${Number($("trRadius").value).toFixed(1)} mm`;
+    $("trAngleVal").textContent = `${$("trAngle").value}°`;
+    $("trSpacingVal").textContent = $("trFull").checked ? "set by the full circle" : `${Number($("trSpacing").value).toFixed(2)} em`;
+    $("trLineVal").textContent = `${Number($("trLine").value).toFixed(2)}×`;
+    for (const b of $("trOrient").querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.orient === orient));
+    const svg = $("trPreview");
+    svg.innerHTML = `${fontStyle()}
+      <circle r="${DISC_R}" fill="${guides ? "#c9ccd1" : bg}"/>
+      <clipPath id="trClip"><circle r="${DISC_R}"/></clipPath>
+      <g clip-path="url(#trClip)"><rect x="${-R}" y="${-R}" width="${2 * R}" height="${2 * R}" fill="${bg}"/>${svgBody("trp")}</g>
+      ${guides ? `<g fill="none" stroke-width="0.35">
+        <circle r="${geo.ri}" stroke="#00a3c4" stroke-dasharray="1.5 1"/><circle r="${geo.end}" stroke="#00a3c4" stroke-dasharray="1.5 1"/>
+        <circle r="${DISC_R}" stroke="#888"/></g>
+        <circle r="${HOLE_R}" fill="#2a2c31"/>` : `<circle r="${HOLE_R}" fill="#2a2c31"/>`}`;
+    // Fit checks against the written ring and the circumference.
+    const notes = [];
+    const ls = lines();
+    const texts = svg.querySelectorAll("textPath");
+    ls.forEach((l, i) => {
+      const inner = l.r - size / 2, outer = l.r + size / 2;
+      if (inner < geo.ri || outer > geo.end) notes.push(`line ${i + 1} reaches ${Math.max(0, inner).toFixed(1)}–${outer.toFixed(1)} mm, outside the written ring`);
+      const used = texts[i]?.getComputedTextLength?.() || 0, room = 2 * Math.PI * Math.max(l.r, 0.01);
+      if (!$("trFull").checked && used > room * 0.99) notes.push(`line ${i + 1} is longer than its circle and overlaps itself`);
+    });
+    $("trInfo").innerHTML = `Written ring ${geo.ri.toFixed(1)}–${geo.end.toFixed(1)} mm from the centre (dashed blue). `
+      + (notes.length ? `<span class="warn">Check: ${esc(notes.join("; "))}.</span>` : "All text fits inside the written ring.");
+  }
+
+  async function addFont(file) {
+    if (!file) return;
+    const buffer = await file.arrayBuffer();
+    const family = `Added ${file.name.replace(/\.[^.]+$/, "").replace(/[^\w -]/g, "")}`.slice(0, 60);
+    const face = new FontFace(family, buffer);
+    await face.load();
+    document.fonts.add(face);
+    const ext = file.name.split(".").pop().toLowerCase();
+    const format = { ttf: "truetype", otf: "opentype", woff: "woff", woff2: "woff2" }[ext] || "truetype";
+    const mime = { truetype: "font/ttf", opentype: "font/otf", woff: "font/woff", woff2: "font/woff2" }[format];
+    let binary = ""; const bytes = new Uint8Array(buffer);
+    for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    added.set(family, { dataUrl: `data:${mime};base64,${btoa(binary)}`, format });
+    fillFonts(family);
+    render();
+    toast(`Added font ${family}`);
+  }
+
+  function download() {
+    const name = safeName($("trName").value || "text-ring");
+    const url = URL.createObjectURL(new Blob([exportSvg()], { type: "image/svg+xml" }));
+    const a = document.createElement("a");
+    a.href = url; a.download = `${name}.svg`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  }
+
+  async function useAsPicture() {
+    const name = safeName($("trName").value || "text-ring");
+    const blob = await rasterizeSvg(new File([exportSvg()], `${name}.svg`, { type: "image/svg+xml" }));
+    const result = await uploadBlob(`upload?kind=image&name=${encodeURIComponent(name + ".png")}`, blob);
+    await refreshFiles();
+    $("imageSelect").value = result.name;
+    if (!$("genOutput").value) $("genOutput").value = result.name.replace(/\.[^.]+$/, "");
+    showTab("generate");
+    await Editor.load(result.name);
+    toast(`Saved ${result.name}. In the editor keep zoom at 100% and the layout on Single so the ring stays where you set it.`);
+  }
+
+  function wire() {
+    fillFonts();
+    for (const id of ["trText", "trFont", "trWeight", "trItalic", "trSize", "trRadius", "trAngle", "trSpacing", "trLine", "trFull", "trInvert", "trGuides"])
+      $(id).addEventListener("input", render);
+    for (const b of $("trOrient").querySelectorAll("button")) b.addEventListener("click", () => { orient = b.dataset.orient; render(); });
+    $("trFontFile").addEventListener("change", guard(() => addFont($("trFontFile").files[0])));
+    $("trDownload").addEventListener("click", guard(download));
+    $("trUse").addEventListener("click", guard(useAsPicture));
+    document.fonts?.ready?.then(() => render());
+  }
+  return { wire, render };
 })();
 
 // ------------------------------------------------------------------ pitch shape sliders and twist preview
@@ -2041,6 +2218,7 @@ async function createCalibration() {
 // ------------------------------------------------------------------ wiring
 function wire() {
   PitchPanel.wire();
+  TextRing.wire();
   for (const button of document.querySelectorAll("#tabs button")) button.addEventListener("click", () => showTab(button.dataset.tab));
   $("checkMedia").addEventListener("click", guard(checkMedia));
   $("ejectBtn").addEventListener("click", guard(() => api("POST", "eject", { device: $("deviceSelect").value })));
