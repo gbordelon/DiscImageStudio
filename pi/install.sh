@@ -4,7 +4,7 @@
 #   cd DiscImageStudio && WORK=/mnt/ssd/dis-work ./pi/install.sh
 #
 # Steps: apt packages -> .NET 10 SDK (user-local) -> publish the linux-arm64 CLI ->
-# check the new calib-* commands -> optional systemd service for the web UI.
+# check the new calib-* commands -> optional systemd services (pi/setup.sh).
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -71,37 +71,11 @@ say "Optional: run the DVD engine self-test now (a few minutes on a Pi 5)? [y/N]
 read -r answer || answer=n
 if [[ "$answer" =~ ^[Yy] ]]; then "$CLI_DIR/disc-image-studio" selftest; fi
 
-say "Optional: install the web UI as a service on port $PORT? [y/N]"
+say "Optional: install the web UI (port $PORT) and the admin page (port 8081) as services? [y/N]"
 read -r answer || answer=n
 if [[ "$answer" =~ ^[Yy] ]]; then
-  sudo tee /etc/systemd/system/discimage-web.service >/dev/null <<EOF
-[Unit]
-Description=Disc Image Studio web UI (Pi burn station)
-After=network-online.target
-Wants=network-online.target
-# Do not start until the drive holding the work folder is mounted; otherwise the
-# server would quietly create an empty work folder on the SD card at the same path.
-RequiresMountsFor=$WORK
-
-[Service]
-User=$USER
-SupplementaryGroups=cdrom
-WorkingDirectory=$REPO/pi
-ExecStart=/usr/bin/python3 $REPO/pi/server.py --cli $CLI_DIR/disc-image-studio --work $WORK --port $PORT
-Restart=on-failure
-Nice=5
-# wodim locks its write buffer in memory; without this it fails with
-# "Cannot raise RLIMIT_MEMLOCK limits" / "Cannot get mmap".
-LimitMEMLOCK=infinity
-
-[Install]
-WantedBy=multi-user.target
-EOF
-  sudo systemctl daemon-reload
-  sudo systemctl enable --now discimage-web.service
-  sleep 2
-  echo "Service started. Open: http://$(hostname -I | awk '{print $1}'):$PORT/#token=$(cat "$WORK/token")"
+  WORK="$WORK" CLI_DIR="$CLI_DIR" PORT="$PORT" DOTNET_ROOT="$DOTNET_ROOT" "$REPO/pi/setup.sh"
 else
-  echo "Start it by hand with:"
+  echo "Install them later with ./pi/setup.sh, or start the web UI by hand with:"
   echo "  python3 $REPO/pi/server.py --cli $CLI_DIR/disc-image-studio --work $WORK --port $PORT"
 fi

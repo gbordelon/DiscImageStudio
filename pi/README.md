@@ -134,6 +134,27 @@ Disc images and pictures are listed with size and date. Tick rows (click a row; 
 *Select all* ticks everything shown) and press *Delete selected*. Deleting a disc image also deletes its
 sidecar files and read-back previews. Pictures can be filtered to uploaded pictures or read-back previews.
 
+### Services and the admin page
+
+`./pi/setup.sh` installs or updates two systemd services and is safe to run again at any time
+(files are rewritten only when they change; `daemon-reload` runs only then; both services are started
+or restarted at the end):
+
+* `discimage-web.service`: the web UI on port 8080, logging to the journal as `discimage-web`.
+* `discimage-admin.service`: the admin page on port 8081.
+
+It also keeps the journal across reboots (`/etc/systemd/journald.conf.d/discimage.conf`, capped at 200 MB;
+`JOURNAL_PERSIST=0` to skip) and adds `/etc/sudoers.d/discimage-admin`, which lets the admin page restart these
+two services and nothing else. Re-running keeps the work folder, CLI folder and port of an existing install;
+override with `WORK=… CLI_DIR=… PORT=… ADMIN_PORT=… ./pi/setup.sh`.
+
+The admin page (`http://<pi>:8081/`, same access token as the web UI) shows the current commit, incoming commits,
+local changes, whether the CLI is older than the C# code, the web UI's service state and its log. Buttons:
+*Check for updates* (`git fetch`), *Pull and restart* (`git pull --ff-only`, rebuild the CLI if `src/` changed,
+restart the web UI), *Restart the web UI*, *Rebuild the CLI now* (published beside the live copy, then swapped, so
+a running job keeps the old binary; the previous build stays in `~/dis.prev`), and *Restart this admin page*.
+Logs: `journalctl -u discimage-web -f` and `journalctl -u discimage-admin -f`.
+
 ### Track spacing and the twist preview
 
 The engine stores the spiral's track-spacing shape as three tiny coefficients,
