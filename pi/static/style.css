@@ -9,6 +9,8 @@
           --accent: #6f95ff; --accent-ink: #0d1020; --warn: #e6a23c; --bad: #ff6b60; --good: #5ccf7e; }
 }
 * { box-sizing: border-box; }
+a { color: var(--accent); }
+a:visited { color: var(--accent); }
 body { margin: 0; background: var(--bg); }
 header { padding: 14px 20px 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 24px; }
 h1 { font-size: 19px; margin: 0; font-weight: 650; }
@@ -134,3 +136,19 @@ table.edges { margin: 8px 0; max-width: 560px; } table.edges th { font-weight: 5
 .qrItem .row { margin: 0; gap: 4px; }
 .qrItem button { padding: 2px 8px; }
 #qrOrient { margin: 4px 0 8px; flex-wrap: wrap; }
+
+/* files tab */
+.cardHead { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.fileBar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin: 4px 0 8px; }
+.fileBar .danger:disabled { opacity: 0.45; }
+.tableWrap { overflow-x: auto; }
+table.files th { font-weight: 500; color: var(--muted); font-size: 12px; white-space: nowrap; }
+table.files td.name { word-break: break-all; min-width: 12em; }
+table.files tr.sel td { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+table.files tbody tr { cursor: pointer; user-select: none; }
+table.files td.actions { white-space: nowrap; text-align: right; }
+table.files td.actions a, table.files td.actions button { margin-left: 6px; }
+table.files .thumbCell img { width: 44px; height: 44px; object-fit: contain; background: #fff; border-radius: 4px; display: block; }
+table.files td.date { white-space: nowrap; color: var(--muted); }
+a.btn { display: inline-block; padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px; text-decoration: none; color: var(--ink); font-size: 13px; }
+a.btn:hover { border-color: var(--accent); }

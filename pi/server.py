@@ -1125,6 +1125,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json(burn_history())
         if method == "GET" and head == "files":
             return self._json(list_files())
+        if method == "POST" and head == "files" and parts[1:] == ["delete"]:
+            paths = self._body_json().get("paths")
+            if not isinstance(paths, list) or not paths or len(paths) > 500:
+                raise ApiError(400, "paths must list 1 to 500 files.")
+            deleted, failed = [], []
+            for rel in paths:
+                try:
+                    delete_file(str(rel))
+                    deleted.append(rel)
+                except ApiError as error:
+                    failed.append({"path": str(rel)[:200], "error": str(error)})
+            return self._json({"deleted": deleted, "failed": failed})
         if method == "DELETE" and head == "files":
             delete_file("/".join(parts[1:]))
             return self._json({"ok": True})

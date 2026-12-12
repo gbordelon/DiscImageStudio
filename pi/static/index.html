@@ -139,11 +139,11 @@
             <label>Background (outside the picture) <select id="editBg"><option value="#ffffff">White</option><option value="#000000">Black</option></select></label>
             <h3>Tone</h3>
             <div class="row">
-              <label>Levels <select id="genLevels"><option value="2">2</option><option value="4">4 (CD only)</option></select></label>
+              <label id="genLevelsBox">Levels <select id="genLevels"><option value="2">2</option><option value="4">4</option></select></label>
               <label>Dither <input type="number" id="genDither" min="0" max="1" step="0.05" value="0"></label>
             </div>
             <label>Brightness <span id="brightVal">0</span><input type="range" id="genBright" min="-64" max="64" step="1" value="0"></label>
-            <p class="muted">Brightness moves the black/white threshold, so it changes mid-greys only.</p>
+            <p class="muted" id="toneHint"></p>
             <div id="singleSave" class="row">
               <button id="editReset" class="ghost">Reset</button>
               <button id="editSave" class="primary">Save edited picture</button>
@@ -499,19 +499,41 @@
 
   <!-- ============================================================ FILES -->
   <section id="tab-files" class="tab hidden">
+    <div class="card">
+      <div class="cardHead">
+        <h2>Disc images</h2>
+        <span class="muted" id="isoSummary"></span>
+      </div>
+      <div class="fileBar">
+        <label class="check"><input type="checkbox" id="isoAll"> Select all</label>
+        <span class="muted" id="isoCount"></span>
+        <button class="danger" id="isoDelete" disabled>Delete selected</button>
+      </div>
+      <div class="tableWrap"><table id="isoTable" class="files"></table></div>
+      <label>Upload a finished image (.iso, or .raw CD audio) <input type="file" id="isoUpload" accept=".iso,.raw"></label>
+    </div>
+    <div class="card">
+      <div class="cardHead">
+        <h2>Pictures</h2>
+        <span class="muted" id="upSummary"></span>
+      </div>
+      <div class="fileBar">
+        <div class="seg" role="group" aria-label="Show" id="upFilter">
+          <button data-show="all" aria-pressed="true">All</button>
+          <button data-show="uploads" aria-pressed="false">Uploaded pictures</button>
+          <button data-show="previews" aria-pressed="false">Read-back previews</button>
+        </div>
+        <label class="check"><input type="checkbox" id="upAll"> Select all shown</label>
+        <span class="muted" id="upCount"></span>
+        <button class="danger" id="upDelete" disabled>Delete selected</button>
+      </div>
+      <div class="tableWrap"><table id="uploadTable" class="files"></table></div>
+      <p class="muted">Tip: click a row to select it; shift-click selects a range.</p>
+    </div>
     <div class="grid2">
       <div class="card">
-        <h2>Disc images</h2>
-        <table id="isoTable"></table>
-        <label>Upload a finished image (.iso, or .raw CD audio) <input type="file" id="isoUpload" accept=".iso,.raw"></label>
-      </div>
-      <div class="card">
-        <h2>Uploaded pictures &amp; previews</h2>
-        <table id="uploadTable"></table>
-      </div>
-      <div class="card">
         <h2>Presets</h2>
-        <table id="presetTable"></table>
+        <div class="tableWrap"><table id="presetTable" class="files"></table></div>
       </div>
       <div class="card">
         <h2>Engine</h2>

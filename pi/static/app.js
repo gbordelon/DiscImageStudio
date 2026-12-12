@@ -247,22 +247,134 @@ async function refreshFiles() {
   const currentIso = $("burnIso").value;
   $("burnIso").innerHTML = burnable.map((b) => option(b.path, b.label, b.path === currentIso)).join("") || option("", "(no images yet)");
 
-  $("isoTable").innerHTML = f.isos.map((i) => `<tr><td>${esc(i.name)}</td><td>${(i.family || "dvd").toUpperCase()}</td><td class="num">${bytes(i.size)}</td>
-      <td><button class="ghost" data-burn="${esc(i.path)}">Burn…</button> <a href="${fileUrl(i.path)}" download>Download</a>
-      <button class="ghost danger" data-del="${esc(i.path)}">Delete</button></td></tr>`).join("")
-    || '<tr><td class="muted">No disc images yet.</td></tr>';
-  $("uploadTable").innerHTML = [...f.uploads, ...f.previews].map((u) => `<tr><td><a href="${fileUrl(u.path)}" target="_blank">${esc(u.path)}</a></td>
-      <td class="num">${bytes(u.size)}</td><td><button class="ghost danger" data-del="${esc(u.path)}">Delete</button></td></tr>`).join("")
-    || '<tr><td class="muted">Nothing uploaded.</td></tr>';
+  FilesTab.render(f);
   $("statusline").dataset.free = f.freeBytes;
   Calib.refreshList();
 }
+
+// ------------------------------------------------------------------ files tab: lists with multi-select delete
+const FilesTab = (() => {
+  const sel = { iso: new Set(), up: new Set() };
+  const last = { iso: null, up: null };     // anchor for shift-click ranges
+  let filter = "all", files = { isos: [], uploads: [], previews: [] };
+  const when = (t) => new Date(t * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+  const isPicture = (name) => /\.(png|jpe?g|gif|bmp|webp)$/i.test(name);
+
+  function shownUploads() {
+    const ups = files.uploads.map((u) => ({ ...u, kind: "Uploaded picture" }));
+    const pre = files.previews.map((u) => ({ ...u, kind: "Read-back preview" }));
+    return filter === "uploads" ? ups : filter === "previews" ? pre : [...ups, ...pre].sort((a, b) => b.mtime - a.mtime);
+  }
+
+  function render(f) {
+    files = f;
+    const present = new Set([...f.isos, ...f.uploads, ...f.previews].map((x) => x.path));
+    for (const set of Object.values(sel)) for (const p of [...set]) if (!present.has(p)) set.delete(p);
+
+    const isoBytes = f.isos.reduce((a, i) => a + i.size, 0);
+    $("isoSummary").textContent = `${f.isos.length} image${f.isos.length === 1 ? "" : "s"} · ${bytes(isoBytes)} · ${bytes(f.freeBytes)} free`;
+    $("isoTable").innerHTML = f.isos.length ? `<thead><tr><th></th><th>Name</th><th>Type</th><th class="num">Size</th><th>Made</th><th></th></tr></thead><tbody>`
+      + f.isos.map((i) => `<tr data-pick="iso" data-path="${esc(i.path)}" class="${sel.iso.has(i.path) ? "sel" : ""}">
+          <td><input type="checkbox" ${sel.iso.has(i.path) ? "checked" : ""} aria-label="Select ${esc(i.name)}"></td>
+          <td class="name">${esc(i.name)}</td><td>${(i.family || "dvd").toUpperCase()}</td><td class="num">${bytes(i.size)}</td>
+          <td class="date">${when(i.mtime)}</td>
+          <td class="actions"><button class="ghost" data-burn="${esc(i.path)}">Burn…</button><a class="btn" href="${fileUrl(i.path)}" download>Download</a></td></tr>`).join("")
+        + "</tbody>"
+      : '<tr><td class="muted">No disc images yet.</td></tr>';
+
+    const list = shownUploads();
+    const upBytes = [...f.uploads, ...f.previews].reduce((a, u) => a + u.size, 0);
+    $("upSummary").textContent = `${f.uploads.length} uploaded · ${f.previews.length} previews · ${bytes(upBytes)}`;
+    for (const b of $("upFilter").querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.show === filter));
+    $("uploadTable").innerHTML = list.length ? `<thead><tr><th></th><th></th><th>Name</th><th>Kind</th><th class="num">Size</th><th>Added</th><th></th></tr></thead><tbody>`
+      + list.map((u) => `<tr data-pick="up" data-path="${esc(u.path)}" class="${sel.up.has(u.path) ? "sel" : ""}">
+          <td><input type="checkbox" ${sel.up.has(u.path) ? "checked" : ""} aria-label="Select ${esc(u.name)}"></td>
+          <td class="thumbCell">${isPicture(u.name) ? `<img loading="lazy" src="${fileUrl(u.path)}" alt="">` : ""}</td>
+          <td class="name">${esc(u.name)}</td><td class="muted">${u.kind}</td><td class="num">${bytes(u.size)}</td>
+          <td class="date">${when(u.mtime)}</td>
+          <td class="actions"><a class="btn" href="${fileUrl(u.path)}" target="_blank">Open</a></td></tr>`).join("") + "</tbody>"
+      : `<tr><td class="muted">${filter === "previews" ? "No read-back previews." : "Nothing here yet."}</td></tr>`;
+    counts();
+  }
+
+  function counts() {
+    const isoN = sel.iso.size, upShown = shownUploads().map((u) => u.path), upN = upShown.filter((p) => sel.up.has(p)).length;
+    $("isoCount").textContent = isoN ? `${isoN} selected` : "";
+    $("isoDelete").disabled = !isoN;
+    $("isoDelete").textContent = isoN ? `Delete ${isoN} selected` : "Delete selected";
+    $("isoAll").checked = files.isos.length > 0 && isoN === files.isos.length;
+    $("isoAll").indeterminate = isoN > 0 && isoN < files.isos.length;
+    $("upCount").textContent = upN ? `${upN} selected` : "";
+    $("upDelete").disabled = !upN;
+    $("upDelete").textContent = upN ? `Delete ${upN} selected` : "Delete selected";
+    $("upAll").checked = upShown.length > 0 && upN === upShown.length;
+    $("upAll").indeterminate = upN > 0 && upN < upShown.length;
+  }
+
+  function toggle(row, shift) {
+    const group = row.dataset.pick, path = row.dataset.path, set = sel[group];
+    const rows = [...row.closest("tbody").querySelectorAll("tr[data-pick]")];
+    const on = !set.has(path);
+    if (shift && last[group]) {
+      const a = rows.findIndex((r) => r.dataset.path === last[group]), b = rows.indexOf(row);
+      if (a >= 0) for (const r of rows.slice(Math.min(a, b), Math.max(a, b) + 1)) on ? set.add(r.dataset.path) : set.delete(r.dataset.path);
+    } else if (on) set.add(path); else set.delete(path);
+    last[group] = path;
+    for (const r of rows) {
+      const picked = set.has(r.dataset.path);
+      r.classList.toggle("sel", picked);
+      r.querySelector("input[type=checkbox]").checked = picked;
+    }
+    counts();
+  }
+
+  async function remove(group) {
+    const paths = group === "iso" ? [...sel.iso] : shownUploads().map((u) => u.path).filter((p) => sel.up.has(p));
+    if (!paths.length) return;
+    const names = paths.map((p) => p.split("/").pop());
+    const preview = names.slice(0, 8).join("\n") + (names.length > 8 ? `\n…and ${names.length - 8} more` : "");
+    const extra = group === "iso" ? "\n\nTheir sidecar files and read-back previews are deleted too." : "";
+    if (!confirm(`Delete ${paths.length} file${paths.length === 1 ? "" : "s"}?\n\n${preview}${extra}`)) return;
+    const result = await api("POST", "files/delete", { paths });
+    for (const p of result.deleted) sel[group].delete(p);
+    await refreshFiles();
+    toast(result.failed.length
+      ? `Deleted ${result.deleted.length}; ${result.failed.length} failed: ${result.failed.map((x) => x.error).join("; ")}`
+      : `Deleted ${result.deleted.length} file${result.deleted.length === 1 ? "" : "s"}.`);
+  }
+
+  function wire() {
+    for (const id of ["isoTable", "uploadTable"]) {
+      $(id).addEventListener("click", (event) => {
+        if (event.target.closest("a, button")) return;
+        const row = event.target.closest("tr[data-pick]");
+        if (!row) return;
+        if (event.target.matches("input[type=checkbox]")) event.preventDefault();
+        toggle(row, event.shiftKey);
+      });
+    }
+    $("isoAll").addEventListener("change", () => {
+      if ($("isoAll").checked) files.isos.forEach((i) => sel.iso.add(i.path)); else sel.iso.clear();
+      render(files);
+    });
+    $("upAll").addEventListener("change", () => {
+      const shown = shownUploads().map((u) => u.path);
+      if ($("upAll").checked) shown.forEach((p) => sel.up.add(p)); else shown.forEach((p) => sel.up.delete(p));
+      render(files);
+    });
+    for (const b of $("upFilter").querySelectorAll("button")) b.addEventListener("click", () => { filter = b.dataset.show; render(files); });
+    $("isoDelete").addEventListener("click", guard(() => remove("iso")));
+    $("upDelete").addEventListener("click", guard(() => remove("up")));
+  }
+  return { render, wire };
+})();
 
 async function refreshPresets() {
   S.presets = await api("GET", "presets");
   applyFamily(radioValue("genFamily"), $("genPreset"), $("genGeometry"), !!$("genGeometry").dataset.touched);
   applyFamily(radioValue("calibFamily"), $("calibPreset"), $("calibGeometry"));
-  $("presetTable").innerHTML = allPresets().map((p) => `<tr><td>${esc(p.label)}</td><td>${(p.family || "dvd").toUpperCase()}</td>
+  $("presetTable").innerHTML = `<thead><tr><th>Name</th><th>Type</th><th class="num">Radii</th><th class="num">Sectors</th><th></th></tr></thead>`
+    + allPresets().map((p) => `<tr><td class="name">${esc(p.label)}</td><td>${(p.family || "dvd").toUpperCase()}</td>
       <td class="num">${p.innerRadiusMm?.toFixed(3)}–${p.outerRadiusMm?.toFixed(3)} mm</td>
       <td class="num">${p.totalSectors}</td>
       <td>${p.builtIn ? "" : `<button class="ghost danger" data-delpreset="${esc(p.id)}">Delete</button>`}</td></tr>`).join("");
@@ -968,7 +1080,12 @@ const Editor = (() => {
     $("layoutMake").disabled = true;
     try { await makeLayout(); } finally { $("layoutMake").disabled = false; }
   }));
-  for (const id of ["genLevels", "genDither", "genBright"]) $(id).addEventListener("input", schedule);
+  // Tone settings only show in the Tones view, so switch to it when one changes.
+  for (const id of ["genLevels", "genDither", "genBright"]) $(id).addEventListener("input", () => {
+    const toneRadio = document.querySelector('input[name="editView"][value="tone"]');
+    if (toneRadio && !toneRadio.checked) { toneRadio.checked = true; toneRadio.dispatchEvent(new Event("change", { bubbles: true })); }
+    schedule();
+  });
   for (const radio of document.querySelectorAll("input[name=editView], input[name=editScale]")) radio.addEventListener("change", schedule);
   $("genGeometry").addEventListener("input", schedule);
   window.addEventListener("resize", schedule);
@@ -1786,8 +1903,12 @@ function presetFromParameters(p) {
 
 function updateFamilyHint() {
   const cd = radioValue("genFamily") === "cd";
-  $("genLevels").disabled = !cd;
+  // DVD burns two tones only (marks or no marks), so the Levels choice exists only for CD.
+  $("genLevelsBox").classList.toggle("hidden", !cd);
   if (!cd) $("genLevels").value = "2";
+  $("toneHint").textContent = cd
+    ? "Levels: 2 = black and white; 4 = two extra greys (CD only). Dither spreads tones into fine dots for smoother shading. Brightness moves the tone thresholds."
+    : "DVD burns two tones (written or not), so there is no Levels choice. Use Dither for shades of grey. Brightness moves the black/white threshold, so it changes mid-greys only.";
   $("genFamilyHint").textContent = cd
     ? "Picture only → CD audio track (.raw); with files → Mode 1 data CD. 4 tone levels allowed."
     : "Picture only, or files + picture. 2 tone levels (use dither for greys).";
@@ -2543,6 +2664,7 @@ async function createCalibration() {
 // ------------------------------------------------------------------ wiring
 function wire() {
   PitchPanel.wire();
+  FilesTab.wire();
   TextRing.wire();
   QrRing.wire();
   for (const button of document.querySelectorAll("#tabs button")) button.addEventListener("click", () => showTab(button.dataset.tab));

@@ -128,6 +128,12 @@ The **QR ring** tab spaces square QR codes evenly around the hub.
   0.5 mm. **Download SVG** / **Use as disc picture** work as for the text ring.
 * Scan-test a burned disc with a few phones before making a batch; glare and contrast vary by media and drive.
 
+### Files & presets
+
+Disc images and pictures are listed with size and date. Tick rows (click a row; shift-click selects a range,
+*Select all* ticks everything shown) and press *Delete selected*. Deleting a disc image also deletes its
+sidecar files and read-back previews. Pictures can be filtered to uploaded pictures or read-back previews.
+
 ### Track spacing and the twist preview
 
 The engine stores the spiral's track-spacing shape as three tiny coefficients,
