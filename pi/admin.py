@@ -406,7 +406,7 @@ label { font-size: 13px; display:inline-flex; gap:6px; align-items:center; }
 pre { background: #111; color: #ddd; padding: 10px; border-radius: 8px; font-size: 12px; overflow: auto; max-height: 420px; white-space: pre-wrap; word-break: break-word; margin: 0; }
 .muted { color: var(--muted); font-size: 13px; } .good { color: var(--good); } .bad { color: var(--bad); } .warn { color: var(--warn); }
 ul { margin: 4px 0; padding-left: 18px; font-size: 13px; } code { font-size: 12px; }
-#login { max-width: 420px; margin: 60px auto; } input { font: inherit; padding: 6px; width: 100%; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--ink); }
+#login { max-width: 420px; margin: 60px auto; } input[type=checkbox] { width: auto; } #tokenInput { font: inherit; padding: 6px; width: 100%; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--ink); }
 </style></head>
 <body>
 <header><h1>Disc Image Studio · admin</h1><p class="muted" id="sub"></p></header>
