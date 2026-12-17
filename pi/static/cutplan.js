@@ -321,11 +321,12 @@ const CutPlan = (() => {
     return cells;
   }
 
-  function makeDonor(band) {
+  // `blocked(x, y)` (disc mm) marks extra places a piece may not use, e.g. the kept part of a wall disc.
+  function makeDonor(band, blocked) {
     const forbidden = new Uint8Array(N * N);       // 1 where a piece may not lie (outside the written ring)
     for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
-      const r = Math.hypot(i - OFF + 0.5, j - OFF + 0.5);
-      forbidden[j * N + i] = r < band.inner + 0.75 || r > band.outer - 0.75 ? 1 : 0;   // keep cell corners inside
+      const x = i - OFF + 0.5, y = j - OFF + 0.5, r = Math.hypot(x, y);
+      forbidden[j * N + i] = r < band.inner + 0.75 || r > band.outer - 0.75 || (blocked && blocked(x, y)) ? 1 : 0;   // keep cell corners inside
     }
     return { occupied: new Uint8Array(N * N), forbidden, placements: [] };
   }
@@ -495,7 +496,14 @@ const CutPlan = (() => {
         else throw new Error(`A ${p.kind} piece of ${p.area.toFixed(0)} mm² does not fit a donor disc.`);
       }
       ready.sort((a, b) => b.area - a.area);
-      const donors = [];
+      // Wall discs trimmed by the rectangle: their trimmed-off part is burned anyway, so it is
+      // used first. Pieces stay a full clearance (plus a cell) away from the wall side of the trim.
+      const hosts = discs.filter((d) => d.x - R < rc.x0 || d.x + R > rc.x1 || d.y - R < rc.y0 || d.y + R > rc.y1)
+        .filter((d) => !(d.x + R <= rc.x0 || d.x - R >= rc.x1 || d.y + R <= rc.y0 || d.y - R >= rc.y1))
+        .filter((d) => d.x > rc.x0 - R + 5 && d.x < rc.x1 + R - 5 && d.y > rc.y0 - R + 5 && d.y < rc.y1 + R - 5);
+      const m = opts.clearance + 1;
+      const donors = hosts.map((d) => Object.assign(makeDonor(band, (x, y) =>
+        x + d.x > rc.x0 - m && x + d.x < rc.x1 + m && y + d.y > rc.y0 - m && y + d.y < rc.y1 + m), { host: d.id }));
       for (const [n, p] of ready.entries()) {
         if (n % 4 === 0) progress(`Packing piece ${n + 1} of ${ready.length}`);
         let hit = null, donor = null;
@@ -503,7 +511,7 @@ const CutPlan = (() => {
         if (!hit) { donor = makeDonor(band); donors.push(donor); hit = tryPlace(donor, p.shapes, order); }
         place(donor, p, hit);
       }
-      return { pieces: ready, donors };
+      return { pieces: ready, donors: donors.filter((d) => !d.host || d.placements.length) };
     }
 
     const choices = opts.centreParts === "auto" ? [2, 3, 4] : [Number(opts.centreParts)];
@@ -511,13 +519,16 @@ const CutPlan = (() => {
     for (const k of choices) {
       progress(`Centres in ${k} parts`);
       const result = packAll([...gaps.map((g) => ({ ...g })), ...centrePieces(k)]);
-      if (!best || result.donors.length < best.donors.length) best = { ...result, centreParts: k };
+      const extra = (r) => r.donors.filter((d) => !d.host).length;
+      if (!best || extra(result) < extra(best)) best = { ...result, centreParts: k };
     }
     best.pieces.forEach((p, n) => { p.id = `P${n + 1}`; });
     for (const p of best.pieces) { delete p.shapes; delete p.field; delete p.box; }
     return {
       rect: rc, cuts, options: opts, band, centreParts: best.centreParts, pieces: best.pieces,
-      donors: best.donors.map((d, n) => ({ id: `D${n + 1}`, placements: d.placements.map((pl) => ({
+      donors: best.donors.map((d, n, all) => ({
+        id: d.host || `D${all.slice(0, n + 1).filter((x) => !x.host).length}`, host: d.host || null,
+        placements: d.placements.map((pl) => ({
         piece: pl.piece.id, kind: pl.piece.kind, angle: pl.angle, wallCentroid: pl.wallCentroid, at: pl.at, poly: pl.poly })) })),
     };
   }

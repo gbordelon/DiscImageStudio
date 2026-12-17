@@ -105,6 +105,9 @@ centre cut-out in orange, and the picture fits the rectangle. Then:
   Where two discs or a disc and the edge touch, a piece narrows to a point; it is cut off straight where it is
   *Cut points off where … mm wide* (and up to 4 mm where that keeps a piece whole). Pieces too big for a donor's
   written ring are halved.
+* Wall discs trimmed by the rectangle are burned anyway, so their trimmed-off part is used as donor material first
+  (pieces stay *Space between pieces* + 1 mm clear of the trim). Their wall disc picture then carries those pieces,
+  so **Make disc images** needs a current plan when CNC cutting is on.
 * **Plan the cuts** packs all pieces onto as few donor discs as it can (largest first, *Space between pieces* apart:
   the router bit's diameter plus ~0.5 mm). It runs in the background and takes several seconds to a minute.
   Piece numbers appear on the wall preview and the donor discs are shown below.
@@ -112,7 +115,8 @@ centre cut-out in orange, and the picture fits the rectangle. Then:
   turned to where the piece sits, with ~0.6 mm of extra picture around it. **Make donor disc images** saves them as
   `<layout>-donor-N.png` and queues their disc images. The wall discs still come from **Make disc images**.
 * **Download cut files (.zip)**: `donors/*-cut.svg` (piece outlines, cut with the tool outside the line),
-  `wall/*-cut.svg` (centre circle, tool inside; straight trims marked KEEP / waste), a 1:1 `*-assembly.svg`
+  `wall/*-cut.svg` (centre circle, tool inside; straight trims marked KEEP / waste; pieces in a trimmed-off part,
+  cut those before the trim), a 1:1 `*-assembly.svg`
   with every piece's number and donor disc, `*-plan.json`, and a README with the cutting steps.
 
 Every cut file is one disc on the router: 120 mm, origin at the disc centre, y down, 12 o'clock (the burned alignment

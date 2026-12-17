@@ -992,6 +992,9 @@ const Editor = (() => {
     const s = n / (2 * geo.imageR);
     drawWorld(g, n, n, s, d.x, d.y, geo, false);
     if (isLayout() && st.marks) drawMark(g, n, n, s, d.x, d.y, d, geo);
+    // A wall disc trimmed by the cut plan carries donor pieces in its trimmed-off part.
+    const host = hostDonor(d.id, geo);
+    if (host) drawPlacements(g, n, s, host, geo);
     return new Promise((resolve) => out.toBlob(resolve, "image/png"));
   }
 
@@ -1013,6 +1016,9 @@ const Editor = (() => {
 
   async function makeLayout() {
     if (!img) throw new Error("Upload or pick a picture first.");
+    if (cutActive() && !(cutResult && cutResult.key === cutKey(geometry()))) {
+      throw new Error("Plan the cuts first (CNC cutting is on): trimmed wall discs carry donor pieces in their trimmed-off part.");
+    }
     const layoutName = safeName($("layoutName").value || `${name.replace(/\.[^.]+$/, "")}-wall`);
     const geo = geometry(), geometryForm = readGeometry($("genGeometry"));
     const list = discs(), todo = list.filter((d) => d.included);
@@ -1171,11 +1177,50 @@ const Editor = (() => {
 
   // A donor disc's picture: each piece's part of the wall picture, moved and turned to where the
   // piece sits on the donor, grown by a little bleed so a slightly off cut still shows picture.
+  const hostDonor = (id, geo) => (cutActive() && cutResult && cutResult.key === cutKey(geo)
+    ? cutResult.plan.donors.find((d) => d.host === id) || null : null);
+
   function renderDonor(donor, n, geo, outlines) {
     const out = document.createElement("canvas");
     out.width = out.height = n;
     const g = out.getContext("2d"), s = n / (2 * geo.imageR);
-    g.fillStyle = st.bg; g.fillRect(0, 0, n, n);
+    if (donor.host) {
+      // The wall disc's own picture, with the pieces in its trimmed-off part.
+      const d = discs().find((x) => x.id === donor.host);
+      drawWorld(g, n, n, s, d.x, d.y, geo, false);
+      if (st.marks) drawMark(g, n, n, s, d.x, d.y, d, geo);
+      drawPlacements(g, n, s, donor, geo);
+    } else {
+      g.fillStyle = st.bg; g.fillRect(0, 0, n, n);
+      drawPlacements(g, n, s, donor, geo);
+      drawMark(g, n, n, s, 0, 0, { x: 0, y: 0 }, geo);
+    }
+    if (outlines) {
+      g.setTransform(s, 0, 0, s, n / 2, n / 2);
+      g.lineWidth = 0.5; g.strokeStyle = "#ff7a00";
+      for (const pl of donor.placements) {
+        g.beginPath(); pl.poly.forEach(([x, y], k) => (k ? g.lineTo(x, y) : g.moveTo(x, y))); g.closePath(); g.stroke();
+      }
+      if (donor.host) {
+        const d = discs().find((x) => x.id === donor.host), rc = cutResult.plan.rect;
+        g.setLineDash([2, 1.5]); g.strokeStyle = "#00c8ff";
+        g.strokeRect(rc.x0 - d.x, rc.y0 - d.y, rc.x1 - rc.x0, rc.y1 - rc.y0);
+        g.setLineDash([]);
+      }
+      g.font = "600 5px system-ui"; g.textAlign = "center"; g.textBaseline = "middle";
+      for (const pl of donor.placements) {
+        const [cx, cy] = CutPlan.centroid(pl.poly);
+        g.fillStyle = "#000"; g.fillText(pl.piece, cx + 0.3, cy + 0.3); g.fillStyle = "#fff"; g.fillText(pl.piece, cx, cy);
+      }
+      g.setTransform(1, 0, 0, 1, 0, 0);
+      g.strokeStyle = "rgba(128,128,128,.8)"; g.lineWidth = 1;
+      for (const r of [geo.ri, geo.end]) { g.beginPath(); g.arc(n / 2, n / 2, r * s, 0, 2 * Math.PI); g.stroke(); }
+    }
+    return out;
+  }
+
+  // Each placed piece's part of the wall picture, moved and turned to its place on this disc.
+  function drawPlacements(g, n, s, donor, geo) {
     for (const pl of donor.placements) {
       g.save();
       g.setTransform(s, 0, 0, s, n / 2, n / 2);
@@ -1188,23 +1233,6 @@ const Editor = (() => {
       drawPictureMm(g, geo);
       g.restore();
     }
-    drawMark(g, n, n, s, 0, 0, { x: 0, y: 0 }, geo);
-    if (outlines) {
-      g.setTransform(s, 0, 0, s, n / 2, n / 2);
-      g.lineWidth = 0.5; g.strokeStyle = "#ff7a00";
-      for (const pl of donor.placements) {
-        g.beginPath(); pl.poly.forEach(([x, y], k) => (k ? g.lineTo(x, y) : g.moveTo(x, y))); g.closePath(); g.stroke();
-      }
-      g.font = "600 5px system-ui"; g.textAlign = "center"; g.textBaseline = "middle";
-      for (const pl of donor.placements) {
-        const [cx, cy] = CutPlan.centroid(pl.poly);
-        g.fillStyle = "#000"; g.fillText(pl.piece, cx + 0.3, cy + 0.3); g.fillStyle = "#fff"; g.fillText(pl.piece, cx, cy);
-      }
-      g.setTransform(1, 0, 0, 1, 0, 0);
-      g.strokeStyle = "rgba(128,128,128,.8)"; g.lineWidth = 1;
-      for (const r of [geo.ri, geo.end]) { g.beginPath(); g.arc(n / 2, n / 2, r * s, 0, 2 * Math.PI); g.stroke(); }
-    }
-    return out;
   }
 
   const CutUi = (() => {
@@ -1252,8 +1280,11 @@ const Editor = (() => {
         const kinds = { centre: 0, gap: 0, edge: 0 };
         for (const p of m.plan.pieces) kinds[p.kind]++;
         const wallCount = all.filter((d) => !d.outside).length;
+        const extra = m.plan.donors.filter((d) => !d.host), hosts = m.plan.donors.filter((d) => d.host);
         $("cutStatus").textContent = `${m.plan.pieces.length} pieces (${kinds.centre} centre, ${kinds.gap} gap, ${kinds.edge} edge) on `
-          + `${m.plan.donors.length} donor disc${m.plan.donors.length === 1 ? "" : "s"}, for ${wallCount} wall discs; centres in ${m.plan.centreParts} parts.`
+          + `${extra.length} donor disc${extra.length === 1 ? "" : "s"}`
+          + (hosts.length ? ` plus the trimmed-off parts of ${hosts.map((d) => d.host).join(", ")}` : "")
+          + `, for ${wallCount} wall discs; centres in ${m.plan.centreParts} parts.`
           + ` Planned in ${((performance.now() - started) / 1000).toFixed(0)} s.`;
         showDonors();
         schedule();
@@ -1273,7 +1304,8 @@ const Editor = (() => {
         c.className = "cutThumb";
         fig.append(c);
         const cap = document.createElement("figcaption");
-        cap.textContent = `${donor.id}: ${donor.placements.map((p) => p.piece).join(", ")}`;
+        cap.textContent = `${donor.host ? `Wall disc ${donor.host} (trimmed-off part; blue: the wall edge)` : donor.id}: `
+          + donor.placements.map((p) => p.piece).join(", ");
         fig.append(cap);
         box.append(fig);
       }
@@ -1286,20 +1318,23 @@ const Editor = (() => {
         [`${name}-plan.json`, JSON.stringify({ layout: name, shape: st.grid, gapMm: st.gap, geometry: geo, ...plan }, null, 1)],
         ["README.txt", cutReadme(plan, wall, geo, name)],
       ];
-      for (const donor of plan.donors) files.push([`donors/${name}-donor-${donor.id.slice(1)}-cut.svg`, donorCutSvg(donor, geo, name)]);
-      for (const w of CutPlan.wallCuts(wall, plan.rect, plan.options.centreRadius)) files.push([`wall/${name}-${w.id}-cut.svg`, wallCutSvg(w, geo, name)]);
+      for (const donor of plan.donors.filter((d) => !d.host)) files.push([`donors/${name}-donor-${donor.id.slice(1)}-cut.svg`, donorCutSvg(donor, geo, name)]);
+      for (const w of CutPlan.wallCuts(wall, plan.rect, plan.options.centreRadius)) {
+        files.push([`wall/${name}-${w.id}-cut.svg`, wallCutSvg(w, geo, name, plan.donors.find((d) => d.host === w.id))]);
+      }
       downloadBlob(makeZip(files), `${name}-cuts.zip`);
     }
     async function donorImages() {
       const geo = geometry(), plan = cutResult.plan, name = safeName($("layoutName").value || "wall");
       const existing = new Set((S.files?.isos || []).map((i) => i.name.replace(/\.(iso|raw)$/, "")));
-      const clash = plan.donors.filter((d) => existing.has(`${name}-donor-${d.id.slice(1)}`));
+      const own = plan.donors.filter((d) => !d.host);
+      const clash = own.filter((d) => existing.has(`${name}-donor-${d.id.slice(1)}`));
       if (clash.length && !confirm(`${clash.map((d) => d.id).join(", ")} already have disc images named ${name}-donor-….\n`
           + "Keep those and make only the others? (To remake them, delete them in Files first.)")) return;
-      if (!clash.length && !confirm(`Save ${plan.donors.length} donor disc pictures and queue their disc images (${name}-donor-1 …)?`)) return;
+      if (!clash.length && !confirm(`Save ${own.length} donor disc pictures and queue their disc images (${name}-donor-1 …)?`)) return;
       const geometryForm = readGeometry($("genGeometry"));
       const tone = { dither: Number($("genDither").value), brightness: Number($("genBright").value), levels: geo.family === "cd" ? Number($("genLevels").value) : 2 };
-      for (const donor of plan.donors) {
+      for (const donor of own) {
         const n = donor.id.slice(1), picture = `${name}-donor-${n}.png`;
         $("cutStatus").textContent = `Saving ${picture}…`;
         const blob = await new Promise((resolve) => renderDonor(donor, 2048, geo, false).toBlob(resolve, "image/png"));
@@ -1308,7 +1343,7 @@ const Editor = (() => {
         await api("POST", "jobs", { type: "generate", image: picture, output: `${name}-donor-${n}`, mode: "image",
                                     presetId: $("genPreset").value, ...geometryForm, tone, readbackPreview: false });
       }
-      $("cutStatus").textContent = `${plan.donors.length} donor disc images queued (${name}-donor-1 …). Burn them with the wall discs; cut files are in the .zip.`;
+      $("cutStatus").textContent = `${own.length} donor disc images queued (${name}-donor-1 …). Burn them with the wall discs; cut files are in the .zip.`;
       await refreshFiles(); refreshJobs();
     }
     function wire() {
@@ -1382,9 +1417,14 @@ function donorCutSvg(donor, geo, name) {
     `Cut along the red outlines (tool outside the line). Pieces: ${donor.placements.map((p) => p.piece).join(", ")}.`);
 }
 
-function wallCutSvg(w, geo, name) {
+function wallCutSvg(w, geo, name, host) {
   const body = [`    <circle id="centre" r="${w.centreRadius.toFixed(3)}"/>`,
-    ...w.trims.map(({ line: [[x0, y0], [x1, y1]] }, k) => `    <path id="trim${k + 1}" d="M${x0.toFixed(3)} ${y0.toFixed(3)} L${x1.toFixed(3)} ${y1.toFixed(3)}"/>`)].join("\n");
+    ...w.trims.map(({ line: [[x0, y0], [x1, y1]] }, k) => `    <path id="trim${k + 1}" d="M${x0.toFixed(3)} ${y0.toFixed(3)} L${x1.toFixed(3)} ${y1.toFixed(3)}"/>`),
+    ...(host ? host.placements.map((pl) => `    <path id="${pl.piece}" d="${svgPath(pl.poly)}"/>`) : [])].join("\n");
+  const pieceLabels = host ? host.placements.map((pl) => {
+    const [x, y] = CutPlan.centroid(pl.poly);
+    return `    <text x="${x.toFixed(2)}" y="${y.toFixed(2)}">${pl.piece}</text>`;
+  }).join("\n") : "";
   // Mark which side of each trim stays on the wall.
   const keepLabels = w.trims.map(({ line: [[x0, y0], [x1, y1]], keep }) => {
     const mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
@@ -1392,8 +1432,9 @@ function wallCutSvg(w, geo, name) {
     <text x="${(mx - keep[0] * 8).toFixed(2)}" y="${(my - keep[1] * 8).toFixed(2)}" fill="#999">waste</text>`;
   }).join("\n");
   return discSvg(`${name} wall disc ${w.id}: centre cut-out${w.trims.length ? " and trim" : ""}`, geo, body,
-    `    <text x="0" y="${-(w.centreRadius + 4).toFixed(2)}">${w.id}</text>${keepLabels ? "\n" + keepLabels : ""}`,
-    `Cut the centre circle (tool inside the line)${w.trims.length ? " and the straight trim line(s), tool on the waste side; keep the side marked KEEP" : ""}.`);
+    `    <text x="0" y="${-(w.centreRadius + 4).toFixed(2)}">${w.id}</text>${keepLabels ? "\n" + keepLabels : ""}${pieceLabels ? "\n" + pieceLabels : ""}`,
+    `Cut the centre circle (tool inside the line)${w.trims.length ? " and the straight trim line(s), tool on the waste side; keep the side marked KEEP" : ""}.`
+    + (host ? ` The trimmed-off part also holds pieces ${host.placements.map((p) => p.piece).join(", ")}: cut them out (tool outside the line) before the trim.` : ""));
 }
 
 function assemblySvg(plan, wall, geo, name) {
