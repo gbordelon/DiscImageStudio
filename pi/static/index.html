@@ -118,6 +118,34 @@
                 <label class="check"><input type="checkbox" id="editMarks" checked> Alignment marks</label>
               </div>
               <p class="muted">An alignment mark is a small wedge burned at each disc's 12 o'clock edge. The drive starts writing at a random rotation, so turn each disc on the wall until its mark points up.</p>
+              <div id="cutBox" class="sub hidden">
+                <label class="check"><input type="checkbox" id="cutOn"> Plan for CNC cutting: rectangular wall, centres and gaps filled from donor discs</label>
+                <div id="cutSettings" class="hidden">
+                  <p class="muted">Orange: the finished wall's edge (the longer rows are trimmed) and each disc's centre cut-out.
+                    The picture now fits the rectangle; fillers carry its parts, so it continues across every gap.</p>
+                  <div class="row">
+                    <label>Centre cut-out radius <input type="number" id="cutCentre" min="8" max="45" step="0.5"> mm</label>
+                    <label>Space between pieces <input type="number" id="cutClear" min="0.5" max="12" step="0.5" value="4"> mm</label>
+                  </div>
+                  <div class="row">
+                    <label>Cut points off where <input type="number" id="cutTip" min="0.5" max="6" step="0.5" value="1.5"> mm wide</label>
+                    <label>Centre fillers in <select id="cutParts">
+                      <option value="2">2 halves</option><option value="3">3 parts</option><option value="4">4 quarters</option>
+                      <option value="auto">fewest donor discs (slower)</option></select></label>
+                  </div>
+                  <p class="muted">Space between pieces: your router bit's diameter plus about 0.5 mm. Points: where two discs touch,
+                    a filler narrows to nothing; it is cut off straight where it is this wide (more if that keeps a piece whole).</p>
+                  <div class="row"><button id="cutPlanBtn">Plan the cuts</button><span id="cutStatus" class="muted"></span></div>
+                  <div id="cutResult" class="hidden">
+                    <p class="muted">Piece numbers are drawn on the wall preview. Donor discs (orange outlines are cut lines; the wedge is the 12 o'clock mark):</p>
+                    <div id="cutDonors" class="cutDonors"></div>
+                    <div class="row">
+                      <button id="cutZip">Download cut files (.zip)</button>
+                      <button id="cutDonorImages" class="primary">Make donor disc images</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
               <div id="discPanel" class="sub hidden">
                 <b id="discTitle">Disc</b>
                 <label class="check"><input type="checkbox" id="discInclude" checked> Include in the batch</label>
@@ -554,6 +582,7 @@
 
 <div id="toast" class="hidden"></div>
 <script src="qr.js"></script>
+<script src="cutplan.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

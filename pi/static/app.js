@@ -568,9 +568,13 @@ const Editor = (() => {
     return {
       rot: 0, zoomLog: 0, x: 0, y: 0, mirror: false, invert: false, bg: $("editBg").value || "#ffffff",
       grid: st?.grid || "1x1", gap: st?.gap ?? 20, marks: st?.marks ?? true, wall: st?.wall || "#2a2c31",
-      excluded: [],
+      excluded: [], cut: st?.cut || { on: false, centre: null, clear: 4, tip: 1.5, parts: "2" },
     };
   }
+  // CNC cut planning (hexagonal walls): rectangle, centre cut-outs and filler pieces.
+  const cutActive = () => !!(st.cut?.on && parseShape(st.grid)?.hex);
+  const cutCentre = (geo) => st.cut.centre ?? Math.round((geo.ri + 1) * 10) / 10;
+  let cutResult = null;           // { key, plan }
   const zoom = () => Math.pow(2, st.zoomLog);
   const isLayout = () => st.grid !== "1x1";
   const letters = "ABCDEFG";
@@ -596,8 +600,17 @@ const Editor = (() => {
     const xs = out.map((d) => d.x), ys = out.map((d) => d.y);
     const cx = (Math.min(...xs) + Math.max(...xs)) / 2, cy = (Math.min(...ys) + Math.max(...ys)) / 2;
     for (const d of out) { d.x -= cx; d.y -= cy; }
+    if (cutActive()) {
+      // Discs that end up (almost) entirely outside the wall rectangle are not burned at all.
+      const rc = CutPlan.wallRect(out);
+      for (const d of out) {
+        const dx = Math.max(rc.x0 - d.x, 0, d.x - rc.x1), dy = Math.max(rc.y0 - d.y, 0, d.y - rc.y1);
+        if (Math.hypot(dx, dy) > DISC_R - 5) { d.included = false; d.outside = true; }
+      }
+    }
     return out;
   }
+  const cutRect = () => (cutActive() ? CutPlan.wallRect(discs()) : null);
 
   function extent() {
     const list = discs(), shape = parseShape(st.grid) || parseShape("1x1");
@@ -644,6 +657,8 @@ const Editor = (() => {
   // The box the picture covers at 100% zoom: one disc's sampling square, or the whole layout.
   function fitBox(geo) {
     if (!isLayout()) return { w: 2 * geo.imageR, h: 2 * geo.imageR };
+    const rc = cutRect();
+    if (rc) return { w: rc.x1 - rc.x0, h: rc.y1 - rc.y0 };
     const e = extent();
     return { w: e.w, h: e.h };
   }
@@ -753,13 +768,24 @@ const Editor = (() => {
     const [wr, wg, wb] = hex(st.wall), silver = [201, 204, 209];
     const list = discs(), locate = discLocator(list);
     const included = list.map((d) => d.included);
+    const rc = cutRect(), centreR = rc ? cutCentre(geo) : 0;
     for (let y = 0; y < h; y++) {
       const ym = (y + 0.5 - h / 2) / s;
       for (let x = 0; x < w; x++) {
         const xm = (x + 0.5 - w / 2) / s;
         const [k0, r] = locate(xm, ym), i = (y * w + x) * 4;
         let R = px[i], G = px[i + 1], B = px[i + 2];
-        if (r > DISC_R || r < HOLE_R) {
+        const inRect = rc && xm >= rc.x0 && xm <= rc.x1 && ym >= rc.y0 && ym <= rc.y1;
+        if (rc && !inRect) {
+          R = R * 0.1 + wr * 0.9; G = G * 0.1 + wg * 0.9; B = B * 0.1 + wb * 0.9;     // trimmed away
+        } else if (rc && (r > DISC_R || r < centreR)) {
+          // Filled by donor pieces carrying the picture: shown like the written area.
+          if (tone) {
+            const gray = Math.min(255, Math.max(0, 0.299 * R + 0.587 * G + 0.114 * B + bright));
+            R = G = B = levels === 4 ? Math.min(3, Math.max(0, Math.floor(gray / 85 + 0.5 + dither * (phase(x, y) - 0.5)))) * 85
+              : gray >= 128 + dither * 255 * (phase(x, y) - 0.5) ? 255 : 0;
+          }
+        } else if (r > DISC_R || r < HOLE_R) {
           // Wall (or the hole): the picture only faintly, to show what falls in the gaps.
           const k = r < HOLE_R ? 0 : 0.16;
           R = R * k + wr * (1 - k); G = G * k + wg * (1 - k); B = B * k + wb * (1 - k);
@@ -819,6 +845,32 @@ const Editor = (() => {
       ctx.font = `${11 * ratio}px system-ui`; ctx.textAlign = "center"; ctx.textBaseline = "bottom";
       ctx.fillText(`${st.gap} mm`, (x1 + x2) / 2, yy - 7 * ratio);
     }
+    const rc = cutRect();
+    if (rc) {
+      const [x0, y0] = P(rc.x0, rc.y0), [x1, y1] = P(rc.x1, rc.y1);
+      ctx.setLineDash([]); ctx.strokeStyle = "#ff7a00"; ctx.lineWidth = 2 * ratio;
+      ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+      ctx.setLineDash([4 * ratio, 3 * ratio]); ctx.lineWidth = ratio; ctx.strokeStyle = "rgba(255,122,0,.9)";
+      for (const d of discs()) {
+        if (d.outside) continue;
+        const [cx, cy] = P(d.x, d.y);
+        ctx.beginPath(); ctx.arc(cx, cy, cutCentre(geo) * s, 0, Math.PI * 2); ctx.stroke();
+      }
+      ctx.setLineDash([]);
+      const fresh = cutResult && cutResult.key === cutKey(geo);
+      if (fresh) {
+        ctx.strokeStyle = "rgba(255,255,255,.85)"; ctx.lineWidth = ratio;
+        ctx.font = `600 ${Math.max(9 * ratio, 3 * s)}px system-ui`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        for (const p of cutResult.plan.pieces) {
+          ctx.beginPath();
+          p.poly.forEach(([x, y], k) => { const [X, Y] = P(x, y); k ? ctx.lineTo(X, Y) : ctx.moveTo(X, Y); });
+          ctx.closePath(); ctx.stroke();
+          const [cx, cy] = P(...CutPlan.centroid(p.poly));
+          ctx.fillStyle = "rgba(0,0,0,.55)"; ctx.fillText(p.id, cx + ratio, cy + ratio);
+          ctx.fillStyle = "#fff"; ctx.fillText(p.id, cx, cy);
+        }
+      }
+    }
     if (!img) {
       ctx.fillStyle = "#aaa"; ctx.font = `${15 * ratio}px system-ui`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
       ctx.fillText("Upload or pick a picture", w / 2, h / 2);
@@ -832,10 +884,13 @@ const Editor = (() => {
     $("zoomVal").textContent = `${Math.round(zoom() * 100)}%`;
     $("brightVal").textContent = String(Number($("genBright").value) || 0);
     $("gapVal").textContent = `${st.gap} mm`;
-    $("layoutSize").textContent = isLayout()
-      ? `${e.count} discs · ${e.w.toFixed(0)} × ${e.h.toFixed(0)} mm · ${(e.w / 25.4).toFixed(1)} × ${(e.h / 25.4).toFixed(1)} in`
-        + ` · discs cover ${Math.round(e.cover * 100)}% of that box${st.gap === 0 ? " · touching" : ""}`
-      : "";
+    const rc = cutRect();
+    $("layoutSize").textContent = !isLayout() ? "" : rc
+      ? `${discs().filter((d) => !d.outside).length} discs · finished wall ${(rc.x1 - rc.x0).toFixed(0)} × ${(rc.y1 - rc.y0).toFixed(0)} mm`
+        + ` · ${((rc.x1 - rc.x0) / 25.4).toFixed(1)} × ${((rc.y1 - rc.y0) / 25.4).toFixed(1)} in (orange: the cut edge)`
+      : `${e.count} discs · ${e.w.toFixed(0)} × ${e.h.toFixed(0)} mm · ${(e.w / 25.4).toFixed(1)} × ${(e.h / 25.4).toFixed(1)} in`
+        + ` · discs cover ${Math.round(e.cover * 100)}% of that box${st.gap === 0 ? " · touching" : ""}`;
+    CutUi.sync(geo);
     $("editInfo").textContent = (view.full
       ? "Full size: 1 mm on screen ≈ 1 mm on the disc (assumes 96 CSS px per inch; screens vary a little). Scroll to look around. "
       : "") + (isLayout()
@@ -867,6 +922,7 @@ const Editor = (() => {
     }
     if (st.grid.startsWith("hex-")) $("hexRows").value = st.grid.slice(4);
     const layout = isLayout();
+    $("cutBox").classList.toggle("hidden", !parseShape(st.grid)?.hex);
     $("layoutControls").classList.toggle("hidden", !layout);
     $("singleSave").classList.toggle("hidden", layout);
     $("layoutSave").classList.toggle("hidden", !layout);
@@ -888,7 +944,7 @@ const Editor = (() => {
   async function load(fileName, keepLayout = true) {
     name = fileName || "";
     inverted = null;
-    const layout = keepLayout ? { grid: st.grid, gap: st.gap, marks: st.marks, wall: st.wall } : {};
+    const layout = keepLayout ? { grid: st.grid, gap: st.gap, marks: st.marks, wall: st.wall, cut: st.cut } : {};
     st = { ...defaults(), ...layout, excluded: [] };
     syncInputs();
     $("editSaved").textContent = "";
@@ -990,7 +1046,7 @@ const Editor = (() => {
       name: layoutName, shape: st.grid, rows, cols, gapMm: st.gap, family: geo.family, image: name, presetId: $("genPreset").value,
       geometry: geometryForm, tone, discs: entries,
       editor: { rot: st.rot, zoomLog: st.zoomLog, x: st.x, y: st.y, mirror: st.mirror, invert: st.invert, bg: st.bg,
-                marks: st.marks, wall: st.wall },
+                marks: st.marks, wall: st.wall, cut: st.cut },
     });
     $("editSaved").textContent = `Layout ${layoutName}: ${todo.length} pictures saved, ${made} disc images queued. Progress is in the Layouts panel below.`;
     toast(`${made} disc images queued`);
@@ -1070,7 +1126,7 @@ const Editor = (() => {
   $("editInvert").addEventListener("change", () => { st.invert = $("editInvert").checked; schedule(); });
   $("editBg").addEventListener("change", () => { st.bg = $("editBg").value; schedule(); });
   const reset = () => {
-    const keep = { grid: st.grid, gap: st.gap, marks: st.marks, wall: st.wall, excluded: st.excluded };
+    const keep = { grid: st.grid, gap: st.gap, marks: st.marks, wall: st.wall, excluded: st.excluded, cut: st.cut };
     st = { ...defaults(), ...keep }; syncInputs(); schedule();
   };
   $("editReset").addEventListener("click", reset);
@@ -1090,8 +1146,352 @@ const Editor = (() => {
   $("genGeometry").addEventListener("input", schedule);
   window.addEventListener("resize", schedule);
 
-  return { load: (n) => load(n, true), restore, refresh: schedule, discs, state: () => st, shapeLabel, geometry };
+  // ---------------------------------------------------------------- CNC cut plan (inside the editor)
+  function cutKey(geo) {
+    return JSON.stringify({ grid: st.grid, gap: st.gap, centre: cutCentre(geo), tip: st.cut.tip, clear: st.cut.clear,
+                            parts: st.cut.parts, ri: geo.ri, end: geo.end });
+  }
+
+  // Draw the wall picture in wall millimetres (the caller's transform maps mm to pixels).
+  function drawPictureMm(g, geo) {
+    g.fillStyle = st.bg;
+    g.fillRect(-5000, -5000, 10000, 10000);
+    const pic = source();
+    if (!pic) return;
+    g.save();
+    g.translate(st.x, st.y);
+    g.rotate((st.rot * Math.PI) / 180);
+    g.scale(st.mirror ? -1 : 1, 1);
+    const k = mmPerSourcePx(geo);
+    g.scale(k, k);
+    g.imageSmoothingEnabled = true; g.imageSmoothingQuality = "high";
+    g.drawImage(pic, -(pic.naturalWidth || pic.width) / 2, -(pic.naturalHeight || pic.height) / 2);
+    g.restore();
+  }
+
+  // A donor disc's picture: each piece's part of the wall picture, moved and turned to where the
+  // piece sits on the donor, grown by a little bleed so a slightly off cut still shows picture.
+  function renderDonor(donor, n, geo, outlines) {
+    const out = document.createElement("canvas");
+    out.width = out.height = n;
+    const g = out.getContext("2d"), s = n / (2 * geo.imageR);
+    g.fillStyle = st.bg; g.fillRect(0, 0, n, n);
+    for (const pl of donor.placements) {
+      g.save();
+      g.setTransform(s, 0, 0, s, n / 2, n / 2);
+      g.beginPath();
+      offsetPoly(pl.poly, 0.6).forEach(([x, y], k) => (k ? g.lineTo(x, y) : g.moveTo(x, y)));
+      g.closePath(); g.clip();
+      g.translate(pl.at[0], pl.at[1]);
+      g.rotate(pl.angle);
+      g.translate(-pl.wallCentroid[0], -pl.wallCentroid[1]);
+      drawPictureMm(g, geo);
+      g.restore();
+    }
+    drawMark(g, n, n, s, 0, 0, { x: 0, y: 0 }, geo);
+    if (outlines) {
+      g.setTransform(s, 0, 0, s, n / 2, n / 2);
+      g.lineWidth = 0.5; g.strokeStyle = "#ff7a00";
+      for (const pl of donor.placements) {
+        g.beginPath(); pl.poly.forEach(([x, y], k) => (k ? g.lineTo(x, y) : g.moveTo(x, y))); g.closePath(); g.stroke();
+      }
+      g.font = "600 5px system-ui"; g.textAlign = "center"; g.textBaseline = "middle";
+      for (const pl of donor.placements) {
+        const [cx, cy] = CutPlan.centroid(pl.poly);
+        g.fillStyle = "#000"; g.fillText(pl.piece, cx + 0.3, cy + 0.3); g.fillStyle = "#fff"; g.fillText(pl.piece, cx, cy);
+      }
+      g.setTransform(1, 0, 0, 1, 0, 0);
+      g.strokeStyle = "rgba(128,128,128,.8)"; g.lineWidth = 1;
+      for (const r of [geo.ri, geo.end]) { g.beginPath(); g.arc(n / 2, n / 2, r * s, 0, 2 * Math.PI); g.stroke(); }
+    }
+    return out;
+  }
+
+  const CutUi = (() => {
+    let worker = null;
+    const fields = () => ({ centre: $("cutCentre"), clear: $("cutClear"), tip: $("cutTip"), parts: $("cutParts") });
+    function sync(geo) {
+      const on = cutActive();
+      $("cutOn").checked = !!st.cut.on;
+      $("cutSettings").classList.toggle("hidden", !st.cut.on);
+      const f = fields();
+      if (document.activeElement !== f.centre) f.centre.value = cutCentre(geo);
+      if (document.activeElement !== f.clear) f.clear.value = st.cut.clear;
+      if (document.activeElement !== f.tip) f.tip.value = st.cut.tip;
+      f.parts.value = st.cut.parts;
+      const fresh = on && cutResult && cutResult.key === cutKey(geo);
+      $("cutResult").classList.toggle("hidden", !fresh);
+      if (on && cutResult && !fresh && !worker) $("cutStatus").textContent = "Settings changed: plan the cuts again.";
+    }
+    function read() {
+      const geo = geometry(), f = fields();
+      const centre = Number(f.centre.value);
+      st.cut = {
+        ...st.cut,
+        centre: Number.isFinite(centre) && Math.abs(centre - (Math.round((geo.ri + 1) * 10) / 10)) > 1e-6 ? Math.min(45, Math.max(8, centre)) : null,
+        clear: Math.min(12, Math.max(0.5, Number(f.clear.value) || 4)),
+        tip: Math.min(6, Math.max(0.5, Number(f.tip.value) || 1.5)),
+        parts: f.parts.value,
+      };
+      schedule();
+    }
+    function run() {
+      const geo = geometry();
+      if (worker) worker.terminate();
+      const key = cutKey(geo), all = discs();
+      worker = new Worker("cutplan-worker.js");
+      $("cutPlanBtn").disabled = true;
+      $("cutStatus").textContent = "Planning…";
+      const started = performance.now();
+      worker.onmessage = (event) => {
+        const m = event.data;
+        if (m.progress) { $("cutStatus").textContent = `Planning: ${m.progress}…`; return; }
+        worker.terminate(); worker = null; $("cutPlanBtn").disabled = false;
+        if (m.error) { $("cutStatus").textContent = ""; toast(`Cut plan failed: ${m.error}`); return; }
+        cutResult = { key, plan: m.plan };
+        const kinds = { centre: 0, gap: 0, edge: 0 };
+        for (const p of m.plan.pieces) kinds[p.kind]++;
+        const wallCount = all.filter((d) => !d.outside).length;
+        $("cutStatus").textContent = `${m.plan.pieces.length} pieces (${kinds.centre} centre, ${kinds.gap} gap, ${kinds.edge} edge) on `
+          + `${m.plan.donors.length} donor disc${m.plan.donors.length === 1 ? "" : "s"}, for ${wallCount} wall discs; centres in ${m.plan.centreParts} parts.`
+          + ` Planned in ${((performance.now() - started) / 1000).toFixed(0)} s.`;
+        showDonors();
+        schedule();
+      };
+      worker.postMessage({
+        discs: all.map((d) => ({ id: d.id, row: d.row, x: d.x, y: d.y })),
+        band: { inner: geo.ri + 0.3, outer: geo.end - 0.3 },
+        options: { centreRadius: cutCentre(geo), tipWidth: st.cut.tip, maxTipWidth: Math.max(st.cut.tip, 4), clearance: st.cut.clear, centreParts: st.cut.parts },
+      });
+    }
+    function showDonors() {
+      const geo = geometry(), box = $("cutDonors");
+      box.innerHTML = "";
+      for (const donor of cutResult.plan.donors) {
+        const fig = document.createElement("figure");
+        const c = renderDonor(donor, 360, geo, true);
+        c.className = "cutThumb";
+        fig.append(c);
+        const cap = document.createElement("figcaption");
+        cap.textContent = `${donor.id}: ${donor.placements.map((p) => p.piece).join(", ")}`;
+        fig.append(cap);
+        box.append(fig);
+      }
+    }
+    async function zip() {
+      const geo = geometry(), plan = cutResult.plan, name = safeName($("layoutName").value || "wall");
+      const wall = discs().filter((d) => !d.outside);
+      const files = [
+        [`${name}-assembly.svg`, assemblySvg(plan, wall, geo, name)],
+        [`${name}-plan.json`, JSON.stringify({ layout: name, shape: st.grid, gapMm: st.gap, geometry: geo, ...plan }, null, 1)],
+        ["README.txt", cutReadme(plan, wall, geo, name)],
+      ];
+      for (const donor of plan.donors) files.push([`donors/${name}-donor-${donor.id.slice(1)}-cut.svg`, donorCutSvg(donor, geo, name)]);
+      for (const w of CutPlan.wallCuts(wall, plan.rect, plan.options.centreRadius)) files.push([`wall/${name}-${w.id}-cut.svg`, wallCutSvg(w, geo, name)]);
+      downloadBlob(makeZip(files), `${name}-cuts.zip`);
+    }
+    async function donorImages() {
+      const geo = geometry(), plan = cutResult.plan, name = safeName($("layoutName").value || "wall");
+      const existing = new Set((S.files?.isos || []).map((i) => i.name.replace(/\.(iso|raw)$/, "")));
+      const clash = plan.donors.filter((d) => existing.has(`${name}-donor-${d.id.slice(1)}`));
+      if (clash.length && !confirm(`${clash.map((d) => d.id).join(", ")} already have disc images named ${name}-donor-….\n`
+          + "Keep those and make only the others? (To remake them, delete them in Files first.)")) return;
+      if (!clash.length && !confirm(`Save ${plan.donors.length} donor disc pictures and queue their disc images (${name}-donor-1 …)?`)) return;
+      const geometryForm = readGeometry($("genGeometry"));
+      const tone = { dither: Number($("genDither").value), brightness: Number($("genBright").value), levels: geo.family === "cd" ? Number($("genLevels").value) : 2 };
+      for (const donor of plan.donors) {
+        const n = donor.id.slice(1), picture = `${name}-donor-${n}.png`;
+        $("cutStatus").textContent = `Saving ${picture}…`;
+        const blob = await new Promise((resolve) => renderDonor(donor, 2048, geo, false).toBlob(resolve, "image/png"));
+        await uploadBlob(`upload?kind=image&name=${encodeURIComponent(picture)}`, blob);
+        if (clash.includes(donor)) continue;
+        await api("POST", "jobs", { type: "generate", image: picture, output: `${name}-donor-${n}`, mode: "image",
+                                    presetId: $("genPreset").value, ...geometryForm, tone, readbackPreview: false });
+      }
+      $("cutStatus").textContent = `${plan.donors.length} donor disc images queued (${name}-donor-1 …). Burn them with the wall discs; cut files are in the .zip.`;
+      await refreshFiles(); refreshJobs();
+    }
+    function wire() {
+      $("cutOn").addEventListener("change", () => {
+        st.cut = { ...st.cut, on: $("cutOn").checked };
+        if (st.cut.on && !st.marks) { st.marks = true; $("editMarks").checked = true; toast("Alignment marks turned on: the router needs them to line up each disc."); }
+        schedule();
+      });
+      for (const el of Object.values(fields())) el.addEventListener("change", read);
+      $("cutPlanBtn").addEventListener("click", run);
+      $("cutZip").addEventListener("click", guard(zip));
+      $("cutDonorImages").addEventListener("click", guard(donorImages));
+    }
+    return { sync, wire };
+  })();
+  CutUi.wire();
+
+  return { load: (n) => load(n, true), restore, refresh: schedule, discs, state: () => st, shapeLabel, geometry,
+           cut: { result: () => cutResult, renderDonor, drawPictureMm } };
 })();
+
+// ------------------------------------------------------------------ cut files (SVG, zip)
+// Outline grown (d > 0) or shrunk along each vertex's averaged edge normal; pieces are listed
+// with positive area (y down), so (dy, -dx) points outward.
+function offsetPoly(poly, d) {
+  const n = poly.length;
+  return poly.map((p, i) => {
+    const a = poly[(i + n - 1) % n], b = poly[(i + 1) % n];
+    const e1 = [p[0] - a[0], p[1] - a[1]], e2 = [b[0] - p[0], b[1] - p[1]];
+    const l1 = Math.hypot(...e1) || 1, l2 = Math.hypot(...e2) || 1;
+    let nx = e1[1] / l1 + e2[1] / l2, ny = -e1[0] / l1 - e2[0] / l2;
+    const l = Math.hypot(nx, ny) || 1;
+    nx /= l; ny /= l;
+    const k = Math.min(3, 1 / Math.max(0.35, (nx * e2[1] - ny * e2[0]) / l2 || 1));   // keep the edge offset ≈ d at corners
+    return [p[0] + nx * d * k, p[1] + ny * d * k];
+  });
+}
+const svgPath = (poly) => "M" + poly.map(([x, y]) => `${x.toFixed(3)} ${y.toFixed(3)}`).join(" L") + " Z";
+const svgEsc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+// Common frame for one disc on the router: 120 mm square, origin at the disc centre, y down,
+// 12 o'clock (the burned alignment mark) at the top. Layers: reference (do not cut), cut, labels.
+function discSvg(title, geo, cutBody, labels, notes) {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="124mm" height="124mm" viewBox="-62 -62 124 124">
+  <title>${svgEsc(title)}</title>
+  <desc>${svgEsc(notes)}</desc>
+  <g id="reference" fill="none" stroke="#9a9a9a" stroke-width="0.2">
+    <circle r="60"/><circle r="7.5"/>
+    <circle r="${geo.ri.toFixed(2)}" stroke-dasharray="1 1"/><circle r="${geo.end.toFixed(2)}" stroke-dasharray="1 1"/>
+    <path d="M0 -61.5 L0 -54" stroke="#000" stroke-width="0.35"/>
+    <text x="1" y="-56" font-size="2.6" fill="#000" stroke="none">12 o'clock: line up with the burned mark</text>
+  </g>
+  <g id="cut" fill="none" stroke="#ff0000" stroke-width="0.1">
+${cutBody}
+  </g>
+  <g id="labels" font-family="sans-serif" font-size="3.2" text-anchor="middle" dominant-baseline="central" fill="#0050ff">
+${labels}
+  </g>
+</svg>
+`;
+}
+
+function donorCutSvg(donor, geo, name) {
+  const body = donor.placements.map((pl) => `    <path id="${pl.piece}" d="${svgPath(pl.poly)}"/>`).join("\n");
+  const labels = donor.placements.map((pl) => {
+    const [x, y] = CutPlan.centroid(pl.poly);
+    return `    <text x="${x.toFixed(2)}" y="${y.toFixed(2)}">${pl.piece}</text>`;
+  }).join("\n");
+  return discSvg(`${name} donor ${donor.id}: cut out the pieces`, geo, body, labels,
+    `Cut along the red outlines (tool outside the line). Pieces: ${donor.placements.map((p) => p.piece).join(", ")}.`);
+}
+
+function wallCutSvg(w, geo, name) {
+  const body = [`    <circle id="centre" r="${w.centreRadius.toFixed(3)}"/>`,
+    ...w.trims.map(({ line: [[x0, y0], [x1, y1]] }, k) => `    <path id="trim${k + 1}" d="M${x0.toFixed(3)} ${y0.toFixed(3)} L${x1.toFixed(3)} ${y1.toFixed(3)}"/>`)].join("\n");
+  // Mark which side of each trim stays on the wall.
+  const keepLabels = w.trims.map(({ line: [[x0, y0], [x1, y1]], keep }) => {
+    const mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
+    return `    <text x="${(mx + keep[0] * 8).toFixed(2)}" y="${(my + keep[1] * 8).toFixed(2)}">KEEP</text>
+    <text x="${(mx - keep[0] * 8).toFixed(2)}" y="${(my - keep[1] * 8).toFixed(2)}" fill="#999">waste</text>`;
+  }).join("\n");
+  return discSvg(`${name} wall disc ${w.id}: centre cut-out${w.trims.length ? " and trim" : ""}`, geo, body,
+    `    <text x="0" y="${-(w.centreRadius + 4).toFixed(2)}">${w.id}</text>${keepLabels ? "\n" + keepLabels : ""}`,
+    `Cut the centre circle (tool inside the line)${w.trims.length ? " and the straight trim line(s), tool on the waste side; keep the side marked KEEP" : ""}.`);
+}
+
+function assemblySvg(plan, wall, geo, name) {
+  const rc = plan.rect, pad = 10, W = rc.x1 - rc.x0 + 2 * pad, H = rc.y1 - rc.y0 + 2 * pad + 12;
+  const where = new Map();
+  for (const d of plan.donors) for (const pl of d.placements) where.set(pl.piece, d.id);
+  const colour = { centre: "#f1d9a7", gap: "#f2b8b8", edge: "#b9d3f0" };
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="${W.toFixed(1)}mm" height="${H.toFixed(1)}mm" viewBox="${(rc.x0 - pad).toFixed(2)} ${(rc.y0 - pad).toFixed(2)} ${W.toFixed(2)} ${H.toFixed(2)}">
+  <title>${svgEsc(name)} assembly map, 1:1 (wall ${(rc.x1 - rc.x0).toFixed(0)} × ${(rc.y1 - rc.y0).toFixed(0)} mm)</title>
+  <defs><clipPath id="wall"><rect x="${rc.x0}" y="${rc.y0}" width="${rc.x1 - rc.x0}" height="${rc.y1 - rc.y0}"/></clipPath></defs>
+  <g clip-path="url(#wall)" fill="none" stroke="#555" stroke-width="0.3">
+${wall.map((d) => `    <circle cx="${d.x.toFixed(2)}" cy="${d.y.toFixed(2)}" r="60"/>`).join("\n")}
+  </g>
+  <g stroke="#333" stroke-width="0.2">
+${plan.pieces.map((p) => `    <path d="${svgPath(p.poly)}" fill="${colour[p.kind]}"/>`).join("\n")}
+  </g>
+  <rect x="${rc.x0}" y="${rc.y0}" width="${rc.x1 - rc.x0}" height="${rc.y1 - rc.y0}" fill="none" stroke="#000" stroke-width="0.6"/>
+  <g font-family="sans-serif" text-anchor="middle" dominant-baseline="central">
+${wall.map((d) => `    <text x="${d.x.toFixed(2)}" y="${(d.y + 38).toFixed(2)}" font-size="7" fill="#555">${d.id}</text>
+    <path d="M${d.x.toFixed(2)} ${(d.y - 54).toFixed(2)} l-2.5 -4 h5 z" fill="#555"/>`).join("\n")}
+${plan.pieces.map((p) => { const [x, y] = CutPlan.centroid(p.poly); return `    <text x="${x.toFixed(2)}" y="${y.toFixed(2)}" font-size="3">${p.id}<tspan x="${x.toFixed(2)}" dy="3.2" font-size="2.2">${where.get(p.id)}</tspan></text>`; }).join("\n")}
+  </g>
+  <text x="${rc.x0}" y="${(rc.y1 + 8).toFixed(2)}" font-family="sans-serif" font-size="4">${svgEsc(name)}: piece number above, donor disc below; disc marks point to 12 o'clock. Print at 100%.</text>
+</svg>
+`;
+}
+
+function cutReadme(plan, wall, geo, name) {
+  const rc = plan.rect;
+  return [
+    `${name}: CNC cut plan`,
+    ``,
+    `Finished wall: ${(rc.x1 - rc.x0).toFixed(1)} x ${(rc.y1 - rc.y0).toFixed(1)} mm. Wall discs: ${wall.map((d) => d.id).join(", ")}.`,
+    `Donor discs: ${plan.donors.length} (${name}-donor-1 ...). Pieces: ${plan.pieces.length}; centres in ${plan.centreParts} parts.`,
+    `Settings: centre cut-out radius ${plan.options.centreRadius} mm, ${plan.options.clearance} mm between pieces, points cut off at ${plan.options.tipWidth} mm (up to ${plan.options.maxTipWidth} mm where that keeps a piece whole).`,
+    ``,
+    `Files`,
+    `  ${name}-assembly.svg   1:1 map of the wall: every piece with its number and donor disc.`,
+    `  donors/*-cut.svg       one per donor disc: piece outlines to cut (layer "cut"), numbers (layer "labels").`,
+    `  wall/*-cut.svg         one per wall disc: the centre circle and any straight trim to the wall's edge.`,
+    `  ${name}-plan.json      everything above as data.`,
+    ``,
+    `Every cut file is drawn for one disc on the tray: 120 mm across, origin at the disc's centre, y down,`,
+    `with 12 o'clock at the top. Units are millimetres. The "reference" layer (outline, hole, written ring,`,
+    `12 o'clock line) is for lining up only; cut the "cut" layer only.`,
+    ``,
+    `Cutting`,
+    `  1. Tape the disc to the tray picture side (shiny side) up, centred on the tray's marks.`,
+    `  2. Turn it until the burned alignment mark (the small wedge at the edge) points at the tray's 12 o'clock mark.`,
+    `  3. Donor pieces: cut along the outlines with the tool OUTSIDE the line (the outline is the piece).`,
+    `     Wall discs: cut the centre circle with the tool INSIDE the line; trims with the tool on the waste side (keep the side marked KEEP).`,
+    `  4. Number the pieces on the back as they come off (see the labels layer).`,
+    ``,
+    `Before relying on this: do test cuts on each kind of disc (DVD-R, DVD+R, CD-R) and check the edges and the`,
+    `position of the cut. Donor pictures have ~0.6 mm of extra picture around each piece to hide small errors.`,
+  ].join("\r\n");
+}
+
+function downloadBlob(blob, fileName) {
+  const url = URL.createObjectURL(blob), a = document.createElement("a");
+  a.href = url; a.download = fileName;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+// Minimal .zip writer (stored, no compression) for text files.
+function makeZip(files) {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; table[n] = c >>> 0; }
+  const crc32 = (bytes) => { let c = 0xffffffff; for (const b of bytes) c = table[(c ^ b) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+  const enc = new TextEncoder(), parts = [], central = [];
+  let offset = 0;
+  const now = new Date();
+  const dosTime = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+  const dosDate = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+  for (const [name, text] of files) {
+    const nameBytes = enc.encode(name), data = enc.encode(text), crc = crc32(data);
+    const local = new DataView(new ArrayBuffer(30));
+    local.setUint32(0, 0x04034b50, true); local.setUint16(4, 20, true); local.setUint16(6, 0x0800, true);
+    local.setUint16(8, 0, true); local.setUint16(10, dosTime, true); local.setUint16(12, dosDate, true);
+    local.setUint32(14, crc, true); local.setUint32(18, data.length, true); local.setUint32(22, data.length, true);
+    local.setUint16(26, nameBytes.length, true); local.setUint16(28, 0, true);
+    parts.push(local, nameBytes, data);
+    const dir = new DataView(new ArrayBuffer(46));
+    dir.setUint32(0, 0x02014b50, true); dir.setUint16(4, 20, true); dir.setUint16(6, 20, true); dir.setUint16(8, 0x0800, true);
+    dir.setUint16(10, 0, true); dir.setUint16(12, dosTime, true); dir.setUint16(14, dosDate, true);
+    dir.setUint32(16, crc, true); dir.setUint32(20, data.length, true); dir.setUint32(24, data.length, true);
+    dir.setUint16(28, nameBytes.length, true); dir.setUint32(42, offset, true);
+    central.push(dir, nameBytes);
+    offset += 30 + nameBytes.length + data.length;
+  }
+  const size = central.reduce((a, p) => a + p.byteLength, 0);
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true); end.setUint16(8, files.length, true); end.setUint16(10, files.length, true);
+  end.setUint32(12, size, true); end.setUint32(16, offset, true);
+  return new Blob([...parts, ...central, end], { type: "application/zip" });
+}
 
 // ------------------------------------------------------------------ layout output panel
 const Layouts = (() => {

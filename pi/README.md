@@ -92,6 +92,33 @@ Options: `--device /dev/sr0`, `--backend growisofs|cdrskin`, `--token …`, `--h
 Hybrid discs (files plus picture): copy a folder into `<work>/data/<name>` and choose
 *Files + picture*.
 
+### CNC cut plan (hexagonal walls)
+
+For a hexagonal wall, tick **Plan for CNC cutting** in the Layout controls. The wall becomes a rectangle: top and
+bottom at the outer edges of the top and bottom rows, sides at the outer edges of the shorter rows (longer rows are
+trimmed; discs that would end up almost entirely outside are left out). The preview shows the edge and each disc's
+centre cut-out in orange, and the picture fits the rectangle. Then:
+
+* Each wall disc's unwritten centre is cut out (radius = start of the written ring + 1 mm by default) and refilled
+  from donor discs in 2 halves, 3 or 4 parts (or *fewest donor discs*, which tries all three).
+* Every empty area inside the rectangle (between discs, and between discs and the edge) becomes a filler piece.
+  Where two discs or a disc and the edge touch, a piece narrows to a point; it is cut off straight where it is
+  *Cut points off where … mm wide* (and up to 4 mm where that keeps a piece whole). Pieces too big for a donor's
+  written ring are halved.
+* **Plan the cuts** packs all pieces onto as few donor discs as it can (largest first, *Space between pieces* apart:
+  the router bit's diameter plus ~0.5 mm). It runs in the background and takes several seconds to a minute.
+  Piece numbers appear on the wall preview and the donor discs are shown below.
+* Fillers carry the wall picture: each donor disc's picture holds every piece's part of the wall picture, moved and
+  turned to where the piece sits, with ~0.6 mm of extra picture around it. **Make donor disc images** saves them as
+  `<layout>-donor-N.png` and queues their disc images. The wall discs still come from **Make disc images**.
+* **Download cut files (.zip)**: `donors/*-cut.svg` (piece outlines, cut with the tool outside the line),
+  `wall/*-cut.svg` (centre circle, tool inside; straight trims marked KEEP / waste), a 1:1 `*-assembly.svg`
+  with every piece's number and donor disc, `*-plan.json`, and a README with the cutting steps.
+
+Every cut file is one disc on the router: 120 mm, origin at the disc centre, y down, 12 o'clock (the burned alignment
+mark) at the top; layers `reference` (do not cut), `cut` and `labels`. Tape the disc picture side up, centre it on the
+tray marks and turn it until its burned mark points to the tray's 12 o'clock. Test-cut each kind of disc first.
+
 ### Text ring
 
 The **Text ring** tab sets text on circles around the hub and makes an SVG.
