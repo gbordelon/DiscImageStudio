@@ -373,8 +373,15 @@
     <div class="grid2">
       <div class="card">
         <h2>Text around the hole</h2>
+        <p class="muted">The disc can carry several separate texts, each with its own font, size and place:
+          for example a large title along the top and smaller text along the bottom. Pick one to edit it.</p>
+        <div class="row">
+          <div class="seg" role="group" aria-label="Texts on the disc" id="trBlocks"></div>
+          <button id="trAddBlock" class="ghost">+ Add text</button>
+          <button id="trRemoveBlock" class="ghost danger">Remove this text</button>
+        </div>
         <label>Text <span class="muted">(each line becomes its own ring)</span>
-          <textarea id="trText" rows="3">DISC IMAGE STUDIO</textarea></label>
+          <textarea id="trText" rows="3"></textarea></label>
         <div class="row">
           <label>Font <select id="trFont"></select></label>
           <label>Weight <select id="trWeight"><option value="400">Regular</option><option value="700" selected>Bold</option></select></label>

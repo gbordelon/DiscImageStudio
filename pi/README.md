@@ -127,7 +127,10 @@ tray marks and turn it until its burned mark points to the tray's 12 o'clock. Te
 
 The **Text ring** tab sets text on circles around the hub and makes an SVG.
 
-* Each line of text becomes its own ring. Choose a font (fonts found on this device, or **Add a font file**:
+* The disc can carry several separate texts (*+ Add text*, *Remove this text*); each has its own text, font, size,
+  orientation, distance, angle and spacing. It starts with a large bold title along the top and smaller text along
+  the bottom; click a text's button to edit it. The preview warns when two texts overlap.
+* Each line of a text becomes its own ring. Choose a font (fonts found on this device, or **Add a font file**:
   .ttf, .otf, .woff, .woff2, which is embedded in the SVG so it renders the same anywhere), weight and italic.
 * **Orientation**: *Tops toward the rim* (reads along the top of the disc) or *Tops toward the centre*
   (reads along the bottom). **Size (zoom)** sets the letter height (2–40 mm), **Distance from centre** the

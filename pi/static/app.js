@@ -1686,8 +1686,44 @@ const TextRing = (() => {
     ["Noto Serif", "Noto Serif"], ["Ubuntu", "Ubuntu"], ["Roboto", "Roboto"],
   ];
   const added = new Map();   // family -> { dataUrl, format }
-  let orient = "out";
   const DISC_R = 60, HOLE_R = 7.5;
+
+  // Each text block has its own settings; the controls edit the selected one.
+  // size is the slider position: letter height = 2 × 20^size mm (2–40 mm).
+  const blocks = [
+    { text: "DISC IMAGE STUDIO", font: "sans-serif", weight: "700", italic: false, size: 0.50, radius: 46,
+      angle: 0, spacing: 0.08, line: 1.15, full: false, orient: "out" },
+    { text: "made on a Raspberry Pi", font: "sans-serif", weight: "400", italic: false, size: 0.27, radius: 46,
+      angle: 0, spacing: 0.05, line: 1.15, full: false, orient: "in" },
+  ];
+  let sel = 0;
+  const cur = () => blocks[sel];
+  const blockLabel = (b, i) => {
+    const words = b.text.trim().split(/\s+/).slice(0, 3).join(" ");
+    return `${i + 1}. ${words.length > 18 ? words.slice(0, 17) + "…" : words || "(empty)"}`;
+  };
+  // Load the selected block into the controls, and read them back.
+  function loadControls() {
+    const b = cur();
+    $("trText").value = b.text; $("trFont").value = b.font; $("trWeight").value = b.weight; $("trItalic").checked = b.italic;
+    $("trSize").value = b.size; $("trRadius").value = b.radius; $("trAngle").value = b.angle;
+    $("trSpacing").value = b.spacing; $("trLine").value = b.line; $("trFull").checked = b.full;
+  }
+  function readControls() {
+    Object.assign(cur(), {
+      text: $("trText").value, font: $("trFont").value, weight: $("trWeight").value, italic: $("trItalic").checked,
+      size: Number($("trSize").value), radius: Number($("trRadius").value), angle: Number($("trAngle").value),
+      spacing: Number($("trSpacing").value), line: Number($("trLine").value), full: $("trFull").checked,
+    });
+  }
+  function renderBlocks() {
+    $("trBlocks").innerHTML = blocks.map((b, i) =>
+      `<button data-block="${i}" aria-pressed="${i === sel}">${esc(blockLabel(b, i))}</button>`).join("");
+    for (const btn of $("trBlocks").querySelectorAll("button")) btn.addEventListener("click", () => {
+      sel = Number(btn.dataset.block); loadControls(); renderBlocks(); render();
+    });
+    $("trRemoveBlock").disabled = blocks.length < 2;
+  }
 
   // A named font is on this device if text in it measures differently from both fallbacks.
   function installed(family) {
@@ -1707,7 +1743,7 @@ const TextRing = (() => {
     if (select) $("trFont").value = select; else if (keep) $("trFont").value = keep;
   }
 
-  const sizeMm = () => 2 * Math.pow(20, Number($("trSize").value));   // 2–40 mm, log scale
+  const sizeMm = (b = cur()) => 2 * Math.pow(20, Number(b.size));   // 2–40 mm, log scale
   const fontCss = (f) => (["sans-serif", "serif", "monospace"].includes(f) ? f : `'${f.replace(/'/g, "")}', sans-serif`);
 
   function geometry() {
@@ -1717,44 +1753,44 @@ const TextRing = (() => {
   // Ring path for one line. "out": clockwise from the bottom, so the middle (50%) is at the top
   // and letters stand with their tops toward the rim. "in": anticlockwise from the top, middle at
   // the bottom, tops toward the centre. Either reads left to right at its middle.
-  function ringPath(r) {
+  function ringPath(r, orient) {
     return orient === "out"
       ? `M 0 ${r} A ${r} ${r} 0 1 1 0 ${-r} A ${r} ${r} 0 1 1 0 ${r}`
       : `M 0 ${-r} A ${r} ${r} 0 1 0 0 ${r} A ${r} ${r} 0 1 0 0 ${-r}`;
   }
 
-  function lines() {
-    const size = sizeMm(), lineH = size * Number($("trLine").value), center = Number($("trRadius").value);
-    const text = $("trText").value.split(/\r?\n/).map((t) => t.trim()).filter(Boolean);
+  function lines(b) {
+    const size = sizeMm(b), lineH = size * Number(b.line), center = Number(b.radius);
+    const text = b.text.split(/\r?\n/).map((t) => t.trim()).filter(Boolean);
     // Later lines sit "below" earlier ones as you read: inward for tops-to-rim, outward for tops-to-centre.
-    const down = orient === "out" ? -1 : 1;
+    const down = b.orient === "out" ? -1 : 1;
     return text.map((t, i) => ({ text: t, r: center + down * (i - (text.length - 1) / 2) * lineH }));
   }
 
-  function svgBody(idPrefix) {
-    const size = sizeMm(), family = $("trFont").value, ink = $("trInvert").checked ? "#fff" : "#000";
-    const spacing = Number($("trSpacing").value), full = $("trFull").checked;
-    const parts = lines().filter((l) => l.r > 0.5).map((l, i) => {
+  function blockSvg(b, idPrefix) {
+    const size = sizeMm(b), ink = $("trInvert").checked ? "#fff" : "#000";
+    const parts = lines(b).filter((l) => l.r > 0.5).map((l, i) => {
       const id = `${idPrefix}${i}`, length = 2 * Math.PI * l.r;
-      return `<path id="${id}" d="${ringPath(l.r)}" fill="none"/>
-    <text font-family="${esc(fontCss(family))}" font-size="${size.toFixed(3)}" font-weight="${$("trWeight").value}"
-          font-style="${$("trItalic").checked ? "italic" : "normal"}" letter-spacing="${(spacing * size).toFixed(3)}" fill="${ink}"
-          dominant-baseline="central"><textPath href="#${id}" startOffset="50%" text-anchor="middle"${full
+      return `<path id="${id}" d="${ringPath(l.r, b.orient)}" fill="none"/>
+    <text font-family="${esc(fontCss(b.font))}" font-size="${size.toFixed(3)}" font-weight="${b.weight}"
+          font-style="${b.italic ? "italic" : "normal"}" letter-spacing="${(b.spacing * size).toFixed(3)}" fill="${ink}"
+          dominant-baseline="central"><textPath href="#${id}" startOffset="50%" text-anchor="middle"${b.full
             ? ` textLength="${(length * 0.985).toFixed(3)}" lengthAdjust="spacing"` : ""}>${esc(l.text)}</textPath></text>`;
     });
-    return `<g transform="rotate(${Number($("trAngle").value)})">${parts.join("\n    ")}</g>`;
+    return `<g transform="rotate(${Number(b.angle)})">${parts.join("\n    ")}</g>`;
   }
+  const svgBody = (idPrefix) => blocks.map((b, i) => blockSvg(b, `${idPrefix}${i}-`)).join("\n  ");
 
   function fontStyle() {
-    const family = $("trFont").value, font = added.get(family);
-    return font ? `<defs><style>@font-face { font-family: '${family}'; src: url(${font.dataUrl}) format('${font.format}'); }</style></defs>` : "";
+    const used = [...new Set(blocks.map((b) => b.font))].filter((f) => added.has(f));
+    return used.length ? `<defs><style>${used.map((f) => `@font-face { font-family: '${f}'; src: url(${added.get(f).dataUrl}) format('${added.get(f).format}'); }`).join(" ")}</style></defs>` : "";
   }
 
   function exportSvg() {
     const R = geometry().imageR, bg = $("trInvert").checked ? "#000" : "#fff";
     return `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="${(2 * R).toFixed(3)}mm" height="${(2 * R).toFixed(3)}mm" viewBox="${-R} ${-R} ${2 * R} ${2 * R}">
-  <title>${esc($("trText").value.replace(/\s+/g, " ").trim())}: text ring for a ${geometry().family.toUpperCase()} (picture radius ${R.toFixed(2)} mm)</title>
+  <title>${esc(blocks.map((b) => b.text).join(" / ").replace(/\s+/g, " ").trim())}: text ring for a ${geometry().family.toUpperCase()} (picture radius ${R.toFixed(2)} mm)</title>
   ${fontStyle()}
   <rect x="${-R}" y="${-R}" width="${2 * R}" height="${2 * R}" fill="${bg}"/>
   ${svgBody("ring")}
@@ -1765,12 +1801,12 @@ const TextRing = (() => {
     const geo = geometry(), R = geo.imageR, bg = $("trInvert").checked ? "#000" : "#fff";
     const guides = $("trGuides").checked;
     const size = sizeMm();
+    for (const b of $("trOrient").querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.orient === cur().orient));
     $("trSizeVal").textContent = `${size.toFixed(1)} mm`;
     $("trRadiusVal").textContent = `${Number($("trRadius").value).toFixed(1)} mm`;
     $("trAngleVal").textContent = `${$("trAngle").value}°`;
     $("trSpacingVal").textContent = $("trFull").checked ? "set by the full circle" : `${Number($("trSpacing").value).toFixed(2)} em`;
     $("trLineVal").textContent = `${Number($("trLine").value).toFixed(2)}×`;
-    for (const b of $("trOrient").querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.orient === orient));
     const svg = $("trPreview");
     svg.innerHTML = `${fontStyle()}
       <circle r="${DISC_R}" fill="${guides ? "#c9ccd1" : bg}"/>
@@ -1782,14 +1818,32 @@ const TextRing = (() => {
         <circle r="${HOLE_R}" fill="#2a2c31"/>` : `<circle r="${HOLE_R}" fill="#2a2c31"/>`}`;
     // Fit checks against the written ring and the circumference.
     const notes = [];
-    const ls = lines();
     const texts = svg.querySelectorAll("textPath");
-    ls.forEach((l, i) => {
-      const inner = l.r - size / 2, outer = l.r + size / 2;
-      if (inner < geo.ri || outer > geo.end) notes.push(`line ${i + 1} reaches ${Math.max(0, inner).toFixed(1)}–${outer.toFixed(1)} mm, outside the written ring`);
-      const used = texts[i]?.getComputedTextLength?.() || 0, room = 2 * Math.PI * Math.max(l.r, 0.01);
-      if (!$("trFull").checked && used > room * 0.99) notes.push(`line ${i + 1} is longer than its circle and overlaps itself`);
+    let k = 0;
+    const spans = [];
+    blocks.forEach((b, bi) => {
+      const sz = sizeMm(b), ls = lines(b).filter((l) => l.r > 0.5), name = blocks.length > 1 ? `text ${bi + 1} ` : "";
+      ls.forEach((l, i) => {
+        const inner = l.r - sz / 2, outer = l.r + sz / 2, line = ls.length > 1 ? `line ${i + 1}` : "";
+        const who = (name + line).trim() || "the text";
+        if (inner < geo.ri || outer > geo.end) notes.push(`${who} reaches ${Math.max(0, inner).toFixed(1)}–${outer.toFixed(1)} mm, outside the written ring`);
+        const used = texts[k]?.getComputedTextLength?.() || 0, room = 2 * Math.PI * Math.max(l.r, 0.01);
+        if (!b.full && used > room * 0.99) notes.push(`${who} is longer than its circle and overlaps itself`);
+        // Angular span (degrees, measured on the screen) for overlap checks between texts.
+        const half = Math.min(180, ((b.full ? room : used) / room) * 180);
+        const middle = (b.orient === "out" ? 0 : 180) + Number(b.angle);
+        spans.push({ who, inner, outer, a0: middle - half, a1: middle + half });
+        k++;
+      });
     });
+    // Texts on the same rings must not run into each other.
+    const wrap = (a) => ((a % 360) + 360) % 360;
+    for (let i = 0; i < spans.length; i++) for (let j = i + 1; j < spans.length; j++) {
+      const p = spans[i], q = spans[j];
+      if (p.outer <= q.inner || q.outer <= p.inner) continue;
+      const gap = Math.abs(((wrap((p.a0 + p.a1) / 2 - (q.a0 + q.a1) / 2) + 180) % 360) - 180);
+      if (gap < (p.a1 - p.a0) / 2 + (q.a1 - q.a0) / 2) notes.push(`${p.who} and ${q.who} overlap`);
+    }
     $("trInfo").innerHTML = `Written ring ${geo.ri.toFixed(1)}–${geo.end.toFixed(1)} mm from the centre (dashed blue). `
       + (notes.length ? `<span class="warn">Check: ${esc(notes.join("; "))}.</span>` : "All text fits inside the written ring.");
   }
@@ -1808,6 +1862,7 @@ const TextRing = (() => {
     for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
     added.set(family, { dataUrl: `data:${mime};base64,${btoa(binary)}`, format });
     fillFonts(family);
+    readControls();
     render();
     toast(`Added font ${family}`);
   }
@@ -1817,9 +1872,21 @@ const TextRing = (() => {
 
   function wire() {
     fillFonts();
-    for (const id of ["trText", "trFont", "trWeight", "trItalic", "trSize", "trRadius", "trAngle", "trSpacing", "trLine", "trFull", "trInvert", "trGuides"])
-      $(id).addEventListener("input", render);
-    for (const b of $("trOrient").querySelectorAll("button")) b.addEventListener("click", () => { orient = b.dataset.orient; render(); });
+    loadControls(); renderBlocks();
+    for (const id of ["trText", "trFont", "trWeight", "trItalic", "trSize", "trRadius", "trAngle", "trSpacing", "trLine", "trFull"])
+      $(id).addEventListener("input", () => { readControls(); if (id === "trText") renderBlocks(); render(); });
+    for (const id of ["trInvert", "trGuides"]) $(id).addEventListener("input", render);
+    for (const b of $("trOrient").querySelectorAll("button")) b.addEventListener("click", () => { cur().orient = b.dataset.orient; render(); });
+    $("trAddBlock").addEventListener("click", () => {
+      // A new text starts as a copy of the selected one's style, on the opposite side.
+      const b = cur();
+      blocks.push({ ...b, text: "New text", orient: b.orient === "out" ? "in" : "out", radius: Math.max(30, b.radius - 8) });
+      sel = blocks.length - 1; loadControls(); renderBlocks(); render();
+    });
+    $("trRemoveBlock").addEventListener("click", () => {
+      if (blocks.length < 2) return;
+      blocks.splice(sel, 1); sel = Math.max(0, sel - 1); loadControls(); renderBlocks(); render();
+    });
     $("trFontFile").addEventListener("change", guard(() => addFont($("trFontFile").files[0])));
     $("trDownload").addEventListener("click", guard(download));
     $("trUse").addEventListener("click", guard(useAsPicture));
